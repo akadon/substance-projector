@@ -1074,7 +1074,10 @@ def _set_map_path(set_name):
             # pitched views left every span unchanged, so the key stayed identical, the
             # old 4-view map was reused, and the new captures were silently ignored - the
             # bake kept reporting views=4 while 6 aligned images sat on disk.
-            parts.append("poses:" + ",".join(sorted(session.get("poses", {}))))
+            parts.append("poses:" + ",".join(
+                p for p in sorted(session.get("poses", {}))
+                if p in LAYER_ORDER
+                or bool(_load_config().get("pitched_views", False))))
             for pose in sorted(session.get("poses", {})):
                 parts.append("%s:%.3f" % (pose, float(session["poses"][pose]["W_world"])))
             fingerprint = hashlib.sha256(
@@ -1207,12 +1210,15 @@ def _build_set_map(set_name, map_path, python_exe):
         sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
 
         views = []
-        # Every captured pose, not just LAYER_ORDER. LAYER_ORDER lists the four level
-        # views, so the two pitched captures were made, aligned, and then never described
-        # to the sampler - the map honestly reported views=4 and the top of the tail stayed
-        # untextured no matter how many extra views were captured.
-        ordered_poses = list(LAYER_ORDER) + sorted(
-            p for p in CAPTURED_POSES if p not in LAYER_ORDER)
+        # Every pose the BAKER will feed it, not every pose captured. These two lists have to
+        # agree or the map describes views the render never supplies (or vice versa). The
+        # pitched poses are opt-in via the same config flag _fast_apply_maps reads, so a
+        # generated sheet - whose top/underside panels do not match this model - is not
+        # forced to use them.
+        include_pitched = bool(_load_config().get("pitched_views", False))
+        ordered_poses = list(LAYER_ORDER)
+        if include_pitched:
+            ordered_poses += sorted(p for p in CAPTURED_POSES if p not in LAYER_ORDER)
         present_poses = [p for p in ordered_poses if session["poses"].get(p)]
         for pose in present_poses:
             spec = session["poses"][pose]
@@ -1335,8 +1341,14 @@ def _fast_apply_maps(sets):
     # the sampling map was rebuilt (so the cache looked fresh) but still described 4 views,
     # and the flat tail never improved. Order is LAYER_ORDER first so the existing
     # view indices stay stable, then anything else in a deterministic order.
-    ordered = list(LAYER_ORDER) + sorted(
-        p for p in CAPTURED_POSES if p not in LAYER_ORDER)
+    #
+    # Pitched views are OPT-IN (config "pitched_views", default off) because they only help
+    # when their panels genuinely show this model's top and underside. A generated sheet
+    # draws its own creature, so its pitched panels rarely match - measured, they add
+    # mismatched art and read as streaks. With a true repaint of the capture, turn them on.
+    ordered = list(LAYER_ORDER)
+    if bool(_load_config().get("pitched_views", False)):
+        ordered += sorted(p for p in CAPTURED_POSES if p not in LAYER_ORDER)
     views = [str(SESSION_DIR / ("aligned_%s.png" % p)) for p in ordered]
     views = [v for v in views if Path(v).exists()]
     if len(views) < len(LAYER_ORDER):
@@ -1590,9 +1602,14 @@ def _paint_eye_texture(eye_colours=None, set_name="Eyes"):
 
     texset = sp_textureset.TextureSet.from_name(set_name)
     stack = texset.get_stack()
+    # Content-addressed resource name. import_project_resource dedupes by name, so reusing
+    # "projector_eyes_eye" on every run made Painter keep the FIRST imported bitmap forever -
+    # the eye layer then pointed at an old texture while the fresh PNG sat unused on disk.
+    # That is why the exported Eye set showed body artwork instead of the iris.
+    digest = hashlib.sha256(out_png.read_bytes()).hexdigest()[:12]
     ident = sp_resource.import_project_resource(
         str(out_png), sp_resource.Usage.TEXTURE,
-        name="projector_%s_eye" % set_name.lower()).identifier
+        name="projector_%s_eye_%s" % (set_name.lower(), digest)).identifier
     if callable(ident):
         ident = ident()
 

@@ -97,10 +97,17 @@ def _figure_bands(rgb, expect):
     if not runs:
         return None
 
-    # Join bands separated by only a small gap (a thin divider bar inside a figure).
+    # Join bands separated by only a hairline gap (a thin divider bar inside a figure).
+    #
+    # The gap has to be smaller than any real gutter, or two neighbouring figures get fused
+    # and the count drops below `expect` - at which point this returns None and EVERY pose
+    # silently receives the whole sheet instead of its panel. Measured on a real 5-panel
+    # sheet: the gutters were 31, 61, 149 and 257 px wide. A 40 px threshold swallowed the
+    # 31 px one, merged panels 1+2, and produced 4 bands for 5 figures.
+    gap_limit = max(12, min(40, w // 120))
     merged = []
     for run in runs:
-        if merged and run[0] - merged[-1][1] < 40:
+        if merged and run[0] - merged[-1][1] < gap_limit:
             merged[-1][1] = run[1]
         else:
             merged.append(run)
@@ -528,13 +535,14 @@ def align_view(art_rgb, session, pose, out_path):
     # Fill the artwork's own background with nearby artwork colour before the
     # reference alpha is applied, so no halo survives at the model edge.
     #
-    # The radius has to cover the gap between the artwork's contour and the model's, not
-    # just a few pixels. A generated sheet is often noticeably slimmer than the render it
-    # is fitted to (Gemini draws its own cheetah), and with the old 48 px reach the gap
-    # beyond that came out as the neutral fill - visible as dark blobs along the muzzle,
-    # chest and flanks. 220 px at full resolution reaches across any realistic mismatch
-    # while staying bounded, so nothing is smeared across the whole canvas.
-    bled, _filled = bleed_edges(art_rgb_w, art_mask_w, radius=220)
+    # The reach is deliberately SHORT. An earlier version used 220 px to cover a generated
+    # sheet being slimmer than the render, and that produced a visible octagonal halo of
+    # smeared colour around every figure in the aligned view - the bleed was outrunning the
+    # silhouette and being exposed by the alpha. 64 px covers the real contour mismatch
+    # (single-digit pixels on a good repaint, tens on a generated one) without dragging
+    # colour far from where it belongs; anything beyond that is filled with the scene
+    # background further down, which is invisible under the alpha.
+    bled, _filled = bleed_edges(art_rgb_w, art_mask_w, radius=64)
 
     canvas = np.zeros((CANVAS, CANVAS, 4), dtype=np.uint8)
     px, py = fit_px * DETAIL, fit_py * DETAIL
@@ -559,10 +567,10 @@ def align_view(art_rgb, session, pose, out_path):
             (CANVAS // 8, CANVAS // 8), Image.BOX)) > 64
         filled = mask_small.copy()
         neutral = np.array([SCENE_BG, SCENE_BG, SCENE_BG], dtype=np.float32)
-        # 24 passes on the 1/8 grid is 24*8 = 192 canvas pixels of reach, matching the
-        # 220 px bleed above closely enough that the two agree at the silhouette. Six
-        # passes left a visible dark collar where the artwork was slimmer than the model.
-        for _ in range(24):
+        # 8 passes on the 1/8 grid = 64 canvas pixels, matching the 64 px bleed above. The
+        # earlier 24 passes (192 px) was sized to the oversized bleed and would have kept
+        # the halo even after the bleed was tightened.
+        for _ in range(8):
             acc = np.zeros_like(col_small)
             cnt = np.zeros(filled.shape, dtype=np.float32)
             for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
