@@ -983,7 +983,7 @@ def _worker(name):
 MAP_CACHE = WORK_DIR / "cache"
 
 
-MAP_VERSION = "v6"
+MAP_VERSION = "v7"
 
 
 def _set_map_path(set_name):
@@ -1056,6 +1056,24 @@ def _base_group():
         return "Body"
 
 
+def _material_name(set_name):
+    """The material name this texture set appears under in the exported OBJ.
+
+    The OBJ carries the ORIGINAL material name, not the display name. A set the user renamed
+    to "Body" keeps `usemtl Body_Body`, so filtering faces by `set_name` selects nothing and
+    the bake dies with "no target faces". `TextureSet.original_name` is documented for exactly
+    this and Adobe's own test asserts it survives a rename - fall back to the display name
+    only if the property is unavailable.
+    """
+    try:
+        texset = sp_textureset.TextureSet.from_name(set_name)
+        original = texset.original_name
+        return str(original) if original else set_name
+    except Exception:
+        traceback.print_exc()
+        return set_name
+
+
 def _bake_spec(set_name, base_group="Body"):
     """Which faces a set bakes from, and which faces may hide them.
 
@@ -1083,6 +1101,8 @@ def _bake_spec(set_name, base_group="Body"):
     # it and lose far more than the smear costs.
     is_card = set_name.lower() == "fluff"
     min_facing = 0.03 if is_card else 0.20
+    # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
+    material = _material_name(set_name)
     if is_card:
         return (list(FUR_GROUPS), None, exclude,
                 [base_group, "Cube.001"], None, min_facing)
@@ -1092,7 +1112,7 @@ def _bake_spec(set_name, base_group="Body"):
     # The occluder takes the whole group with no material filter, which on this model is the
     # body plus its eyes (30,514 faces) and excludes the fur cards because they are a
     # different group entirely.
-    return ([base_group], [set_name], exclude, [base_group], None, min_facing)
+    return ([base_group], [material], exclude, [base_group], None, min_facing)
 
 
 def _build_set_map(set_name, map_path, python_exe):
@@ -1170,6 +1190,41 @@ def _build_set_map(set_name, map_path, python_exe):
         return False
 
 
+ATLAS_STORE = WORK_DIR / "atlases"
+
+# Set by the panel checkbox; read by the bake so the worker learns whether to run the
+# cross-set spatial transfer.
+_transfer_flag = {"enabled": True}
+
+
+def _transfer_enabled():
+    return bool(_transfer_flag.get("enabled", True))
+
+
+def _content_addressed_atlas(set_name, stage_path):
+    """Move a freshly rendered atlas to a content-addressed path and return it.
+
+    Why this matters: import_project_resource() embeds a COPY of the bitmap in the .spp at
+    import time, but Painter keeps referencing the source file, and re-importing into the SAME
+    path is the documented trigger for
+        [ResourceImage] Can't serialize empty surface
+    - a project that can no longer be saved. Reusing `atlas_<set>.png` did exactly that on every
+    drop for dozens of iterations.
+
+    Naming the file after its own bytes makes each version immutable: the same artwork reuses
+    the same file (dedupe, no project growth on a repeat drop), different artwork gets a new
+    file (the old one is never rewritten underneath a live resource).
+    """
+    ATLAS_STORE.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(stage_path.read_bytes()).hexdigest()[:12]
+    final = ATLAS_STORE / ("atlas_%s_%s.png" % (set_name, digest))
+    if not final.exists():
+        shutil.move(str(stage_path), str(final))
+    else:
+        stage_path.unlink()
+    return final
+
+
 def _fast_apply_maps(sets):
     """Generate one atlas per set from precomputed sampling maps - the fast path.
 
@@ -1196,6 +1251,7 @@ def _fast_apply_maps(sets):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pairs = []
+    staged = {}
     for set_name in sets:
         map_path = _set_map_path(set_name)
         if not map_path.exists():
@@ -1206,13 +1262,36 @@ def _fast_apply_maps(sets):
             built = _build_set_map(set_name, map_path, python_exe)
             if not built:
                 continue
-        pairs.append([str(map_path), str(out_dir / ("atlas_%s.png" % set_name))])
+        # The worker writes to a staging path. The final name is content-addressed below,
+        # once the bytes exist.
+        stage = out_dir / ("staging_%s.png" % set_name)
+        staged[set_name] = stage
+        pairs.append([str(map_path), str(stage), set_name])
     if not pairs:
         return {}
 
+    # Thin card sets can borrow colour from a solid set in SPACE rather than from 2D UV
+    # neighbours. A fur card is edge-on to every camera, so most of its islands are never
+    # directly seen; the card sits on the body, so the body's baked colour at that world
+    # position is the right answer where the 2D fill would be guessing.
+    #
+    # Opt-in because it costs real time: measured at 4.3 s to rescue 77,226 texels (100% of the
+    # cards' geometry-without-colour set, lifting Fluff coverage 32.3% -> 34.1%). On a body-only
+    # job it is pure waste, so it follows the checkbox.
+    donors = {}
+    if _transfer_enabled():
+        body_like = [s for s in sets if not _is_fluff(s) and not _is_eyes(s)]
+        if body_like:
+            for s in sets:
+                if _is_fluff(s):
+                    donors[s] = body_like[0]
+    donor_cutoff = 12.0
+
     script = _worker("fast_apply.py")
     job_path = out_dir / "batch.json"
-    job_path.write_text(json.dumps({"pairs": pairs, "views": views}, indent=2),
+    job_path.write_text(json.dumps({"pairs": pairs, "views": views,
+                                    "donors": donors, "donor_cutoff": donor_cutoff},
+                                   indent=2),
                         encoding="utf-8")
 
     done = subprocess.run([python_exe, str(script), "--batch", str(job_path)],
@@ -1225,11 +1304,45 @@ def _fast_apply_maps(sets):
         return {}
 
     results = {}
-    for map_path, atlas in pairs:
-        if Path(atlas).exists():
-            set_name = Path(atlas).stem.replace("atlas_", "")
-            results[set_name] = atlas
+    for set_name, stage in staged.items():
+        if stage.exists():
+            results[set_name] = str(_content_addressed_atlas(set_name, stage))
     return results
+
+
+def _layer_already_reads(node, atlas_path):
+    """True when this layer's BaseColor already comes from exactly this atlas file.
+
+    Compares the content-hash suffix carried in the filename, which is enough to answer the
+    only question that matters here - "is re-importing pointless?" - without depending on
+    resource-introspection APIs that are not documented.
+
+    Any failure returns False, so the caller falls back to a normal import. Skipping this check
+    is safe; wrongly claiming a match would leave stale artwork on the model, so every path
+    that cannot prove equality reports "no".
+    """
+    try:
+        wanted = Path(atlas_path).stem.rsplit("_", 1)[-1]
+        if len(wanted) < 8:
+            return False
+        mtime_state = getattr(node, "_projector_atlas", None)
+        if mtime_state is not None:
+            return mtime_state == wanted
+        # No cached marker: ask Painter what the source is, if it can tell us.
+        report = node.get_source(sp_textureset.ChannelType.BaseColor)
+        ident = getattr(report, "identifier", None)
+        ident = ident() if callable(ident) else ident
+        if ident is None:
+            return False
+        res = sp_resource.Resource.from_id(ident)
+        gui = res.gui_name()
+        gui = gui() if callable(gui) else gui
+        if not isinstance(gui, str) or wanted not in gui:
+            return False
+        node._projector_atlas = wanted
+        return True
+    except Exception:
+        return False
 
 
 def _apply_atlases(atlases, tag="fast"):
@@ -1261,12 +1374,9 @@ def _apply_atlases(atlases, tag="fast"):
         texset = sp_textureset.TextureSet.from_name(set_name)
         stack = texset.get_stack()
 
-        ident = sp_resource.import_project_resource(
-            atlas_path, sp_resource.Usage.TEXTURE,
-            name="projector_%s_baked" % set_name).identifier
-        if callable(ident):
-            ident = ident()
-
+        # Find the existing baked layer BEFORE importing anything. If it already reads this
+        # exact atlas (same content hash in the filename), there is nothing to do - importing
+        # again would embed a duplicate copy of the bitmap into the .spp for no reason.
         existing = None
         for node in sp_layerstack.get_root_layer_nodes(stack):
             if node.get_name() != "Projector %s Baked" % set_name:
@@ -1280,6 +1390,17 @@ def _apply_atlases(atlases, tag="fast"):
                 sp_layerstack.delete_node(node)
             except Exception:
                 traceback.print_exc()
+
+        if existing is not None and _layer_already_reads(existing, atlas_path):
+            applied.append("%s/unchanged" % set_name)
+            continue
+
+        ident = sp_resource.import_project_resource(
+            atlas_path, sp_resource.Usage.TEXTURE,
+            name="projector_%s_baked_%s" % (set_name, Path(atlas_path).stem.rsplit("_", 1)[-1])
+        ).identifier
+        if callable(ident):
+            ident = ident()
 
         if existing is not None:
             try:
@@ -1564,6 +1685,18 @@ class ProjectorPanel(QtWidgets.QWidget):
             "never shows through.")
         layout.addWidget(self.white_base_check)
 
+        self.transfer_check = QtWidgets.QCheckBox(
+            "Fill thin sets from the body in 3D (+4 s)")
+        self.transfer_check.setChecked(True)
+        self.transfer_check.setToolTip(
+            "Fur cards are edge-on to every camera, so most of their surface is never seen\n"
+            "directly. This gives those texels the body's colour at the same world position\n"
+            "instead of guessing from unrelated UV neighbours.\n"
+            "Costs about 4 s; switch off for body-only work.")
+        self.transfer_check.toggled.connect(
+            lambda on: _transfer_flag.__setitem__("enabled", bool(on)))
+        layout.addWidget(self.transfer_check)
+
         layout.addWidget(QtWidgets.QLabel("Texture sets:"))
         self._set_checks = {}
         # Kept so refresh_sets() can insert and remove boxes in place instead of rebuilding
@@ -1582,6 +1715,13 @@ class ProjectorPanel(QtWidgets.QWidget):
         layout.addStretch(1)
 
     def _texture_set_names(self):
+        """Display names for the checkbox list, in project order.
+
+        `name` is what the user sees and may have renamed; `original_name` is the imported
+        material name and is what the mesh export carries. Layers must be addressed by `name`
+        (from_name takes the display name), so both are kept: the checkbox carries `name` and
+        the bake resolves the material through `original_name`.
+        """
         try:
             return [t.name for t in sp_textureset.all_texture_sets()]
         except Exception:

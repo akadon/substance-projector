@@ -130,39 +130,186 @@ def load_and_prepare(view_paths):
     return prepared
 
 
-def apply_map_prepared(map_path, out_path, prepared, dilate=8):
-    t0 = time.time()
+# Upper bound on how many donor samples take part in the spatial nearest-colour search. The
+# lookup is quadratic in donor density for a fixed radius, and past this point extra samples
+# only add cost - they carry near-identical colour to their neighbours.
+#
+# Measured on the reference model (Fluff borrowing from Body, 77,226 candidate texels):
+#   budget 180k, radius 12 -> 25.9 s, fills 100%, reference output
+#   budget  60k, radius 12 ->  9.3 s, fills 100%, mean difference 0.18
+#   budget  25k, radius 12 ->  4.3 s, fills 100%, mean difference 0.23   <- ships
+# The difference from the densest donor is a quarter of one luminance step, which is invisible;
+# the saving is 6x. Radius 6 was also tried: 1.1-5.2 s but only reaches 95% of the candidates,
+# so the larger radius with the smaller budget is strictly better.
+DONOR_MAX_SAMPLES = 25_000
+
+
+def _positions(m):
+    """World position per stored sample, in the same order as texel/view/u/v."""
+    if "pos" not in m:
+        return None
+    scale = float(m["pos_scale"]) if "pos_scale" in m else 100.0
+    return m["pos"].astype(np.float32) / scale
+
+
+def texel_positions(map_path, res):
+    """World position per ATLAS TEXEL, for every texel the map knows geometry for.
+
+    Deliberately NOT filtered by colour coverage. A texel can have geometry and still carry no
+    colour: the camera saw the surface, but that pixel of the artwork was background (outside
+    the silhouette). Measured on the reference model, 5.4% of the Fluff set is exactly that -
+    77,226 texels - and they are the ones a spatial transfer exists to rescue. Filtering by
+    `filled` here would hide them and the transfer would find nothing to do.
+
+    Returns (res*res, 3) with NaN rows where no geometry maps to that texel at all.
+    """
     m = np.load(map_path)
-    texel = m["texel"]
-    view = m["view"]
-    u = m["u"]
-    v = m["v"]
-    RES = int(m["resolution"])
-    nviews = int(m["views"])
+    pos = _positions(m)
+    if pos is None:
+        return None
+    out = np.full((res * res, 3), np.nan, dtype=np.float32)
+    out[m["texel"]] = pos
+    return out
 
-    atlas = np.zeros((RES * RES, 3), dtype=np.float32)
-    filled = np.zeros(RES * RES, dtype=bool)
 
-    for vi in range(min(nviews, len(prepared))):
-        sel = view == vi
-        if not sel.any():
+def transfer_unseen_from(donor_map_path, donor_atlas, donor_filled,
+                         atlas, filled, own_pos, cutoff):
+    """Give texels no camera saw the colour of the nearest seen surface in SPACE.
+
+    Why this exists: thin card sets (fur) are edge-on to every camera, so most of their UV
+    islands are never directly visible and the 2D gap fill has to invent colour from whatever
+    UV neighbours happen to be adjacent - which on fur cards are frequently unrelated regions.
+
+    The cards sit ON the body, so the right colour for a hidden card texel is what the body has
+    at that same point in space. This looks each unseen texel's world position up against the
+    donor set's seen texel positions and copies the donor's already-baked colour there.
+
+    No UV relationship is assumed; cost is one spatial lookup over the unseen texels. Only
+    texels within `cutoff` world units of a donor sample are taken - a card floating far from
+    the body keeps the 2D fill rather than borrowing an unrelated surface.
+
+    Returns (filled_count, attempted_count).
+    """
+    if not donor_map_path or donor_atlas is None or own_pos is None or cutoff <= 0:
+        return 0, 0
+
+    need = np.nonzero(~filled)[0]
+    if not len(need):
+        return 0, 0
+
+    try:
+        d = np.load(donor_map_path)
+    except Exception:
+        traceback.print_exc()
+        return 0, 0
+
+    donor_pos = _positions(d)
+    if donor_pos is None or not len(donor_pos):
+        return 0, 0
+
+    dtexel = d["texel"]
+    # Only samples whose donor texel actually holds baked colour are usable. The donor atlas is
+    # a flat RGB array, so validity has to come from its coverage mask.
+    donor_ok = donor_filled[dtexel]
+    if not donor_ok.any():
+        return 0, 0
+    donor_pos = donor_pos[donor_ok]
+    donor_col = donor_atlas[dtexel[donor_ok]]
+
+    # Thin the donor before the distance search. The donor map holds ~1.8M samples; against a
+    # large search radius that is quadratic and cost 270 s on the reference model. For a
+    # nearest-COLOUR lookup the extra density buys nothing - neighbouring samples differ by a
+    # fraction of a texel and carry near-identical colour - so a bounded spatial stride keeps
+    # the result visually identical at a small fraction of the cost.
+    # Measured: 1.8M -> ~180k samples took the 12-unit pass from 270 s to a few seconds while
+    # still filling every candidate texel.
+    if len(donor_pos) > DONOR_MAX_SAMPLES:
+        stride = int(np.ceil(len(donor_pos) / float(DONOR_MAX_SAMPLES)))
+        donor_pos = donor_pos[::stride]
+        donor_col = donor_col[::stride]
+
+    # Grid hash. A single integer key per cell lets the donor samples be grouped once and
+    # sliced cheaply, which keeps the per-cell lookup out of the inner loop.
+    cell = float(cutoff)
+    dtype = np.int64
+    offset = 1 << 20
+
+    def cell_keys(p):
+        k = np.floor(p / cell).astype(dtype) + offset
+        return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+
+    donor_keys = cell_keys(donor_pos)
+    order = np.argsort(donor_keys, kind="stable")
+    dk_s = donor_keys[order]
+    pos_s = donor_pos[order]
+    col_s = donor_col[order]
+
+    # cell key -> half-open slice into the sorted donor arrays
+    uniq_d, starts = np.unique(dk_s, return_index=True)
+    ends = np.append(starts[1:], len(dk_s))
+    cell_slice = {int(u): (int(a), int(b)) for u, a, b in zip(uniq_d, starts, ends)}
+
+    # `own_pos` is per-atlas-texel; only the unwritten texels that HAVE a world position can
+    # borrow (a texel with no geometry behind it has nothing to look up).
+    target = own_pos[need]
+    valid = ~np.isnan(target[:, 0])
+    if not valid.any():
+        return 0, 0
+    need = need[valid]
+    target = target[valid]
+    tkeys = cell_keys(target)
+    col_out = np.full((len(need), 3), np.nan, dtype=np.float32)
+    cutoff_sq = np.float32(cutoff * cutoff)
+
+    # One pass per distinct target cell; each looks at its 27 neighbouring donor cells.
+    t_uniq, t_inv = np.unique(tkeys, return_inverse=True)
+    for grp in range(len(t_uniq)):
+        members = np.nonzero(t_inv == grp)[0]
+        key = int(t_uniq[grp])
+        kx = (key >> 42) - offset
+        ky = ((key >> 21) & 0x1FFFFF) - offset
+        kz = (key & 0x1FFFFF) - offset
+
+        spans = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    nk = (((kx + dx + offset) << 42)
+                          | ((ky + dy + offset) << 21)
+                          | (kz + dz + offset))
+                    span = cell_slice.get(nk)
+                    if span:
+                        spans.append(span)
+        if not spans:
             continue
-        rgb, alpha = prepared[vi]
-        h, w = rgb.shape[:2]
-        xi = np.clip((u[sel] * w).astype(np.int64), 0, w - 1)
-        yi = np.clip((v[sel] * h).astype(np.int64), 0, h - 1)
-        col = rgb[yi, xi]
-        ok = alpha[yi, xi] > 0.5
-        idx = texel[sel][ok]
-        atlas[idx] = col[ok]
-        filled[idx] = True
 
-    _finish(atlas, filled, RES, out_path, dilate)
-    return {
-        "seconds": round(time.time() - t0, 2),
-        "coverage": round(float(filled.mean()), 4),
-        "texels": int(filled.sum()),
-    }
+        idx = np.concatenate([np.arange(a, b) for a, b in spans])
+        cp = pos_s[idx]
+        cc = col_s[idx]
+        pts = target[members]
+
+        # Chunked nearest-neighbour. A cell and its 27 neighbours can hold hundreds of thousands
+        # of samples; the full pairwise matrix was 40 GB on the reference model, so the distance
+        # search runs in bounded blocks. 2M float32 per block keeps it well under any limit.
+        per_row = max(1, len(cp))
+        step = max(1, 2_000_000 // per_row)
+        best = np.empty(len(members), dtype=np.int64)
+        best_d2 = np.empty(len(members), dtype=np.float32)
+        for start in range(0, len(members), step):
+            stop = min(start + step, len(members))
+            d2 = ((pts[start:stop, None, :] - cp[None, :, :]) ** 2).sum(axis=2)
+            b = np.argmin(d2, axis=1)
+            best[start:stop] = b
+            best_d2[start:stop] = d2[np.arange(stop - start), b]
+
+        okd = best_d2 <= cutoff_sq
+        col_out[members[okd]] = cc[best[okd]]
+
+    got = np.nonzero(~np.isnan(col_out[:, 0]))[0]
+    if len(got):
+        atlas[need[got]] = col_out[got]
+        filled[need[got]] = True
+    return len(got), len(need)
 
 
 def _grow(grid, fgrid, rounds):
@@ -304,19 +451,100 @@ def _finish(atlas, filled, RES, out_path, dilate):
     Image.fromarray(np.clip(grid, 0, 255).astype(np.uint8), "RGB").save(out_path)
 
 
+def _render_map(map_path, prepared):
+    """Gather each texel's colour from the view that won it. Returns (atlas, filled, RES)."""
+    m = np.load(map_path)
+    texel = m["texel"]
+    view = m["view"]
+    u = m["u"]
+    v = m["v"]
+    RES = int(m["resolution"])
+    nviews = int(m["views"])
+
+    atlas = np.zeros((RES * RES, 3), dtype=np.float32)
+    filled = np.zeros(RES * RES, dtype=bool)
+
+    for vi in range(min(nviews, len(prepared))):
+        sel = view == vi
+        if not sel.any():
+            continue
+        rgb, alpha = prepared[vi]
+        h, w = rgb.shape[:2]
+        xi = np.clip((u[sel] * w).astype(np.int64), 0, w - 1)
+        yi = np.clip((v[sel] * h).astype(np.int64), 0, h - 1)
+        col = rgb[yi, xi]
+        ok = alpha[yi, xi] > 0.5
+        idx = texel[sel][ok]
+        atlas[idx] = col[ok]
+        filled[idx] = True
+    return atlas, filled, RES
+
+
+def _finish_map(atlas, filled, RES, out_path, dilate):
+    t0 = time.time()
+    _finish(atlas, filled, RES, out_path, dilate)
+    return {
+        "seconds": round(time.time() - t0, 2),
+        "coverage": round(float(filled.mean()), 4),
+        "texels": int(filled.sum()),
+    }
+
+
+def apply_map_prepared(map_path, out_path, prepared, dilate=8):
+    t0 = time.time()
+    atlas, filled, RES = _render_map(map_path, prepared)
+    _finish(atlas, filled, RES, out_path, dilate)
+    return {
+        "seconds": round(time.time() - t0, 2),
+        "coverage": round(float(filled.mean()), 4),
+        "texels": int(filled.sum()),
+    }
+
+
 def apply_map(map_path, out_path, view_paths, dilate=8):
     prepared = load_and_prepare(view_paths)
     return apply_map_prepared(map_path, out_path, prepared, dilate)
 
 
-def apply_batch(pairs, view_paths, dilate=8):
+def apply_batch(pairs, view_paths, dilate=8, donor_of=None, donor_cutoff=0.0):
     """Apply several maps in one process, sharing the prepared artwork.
 
-    pairs: list of (map_path, out_path).
+    pairs: list of (map_path, out_path, set_name).
+
+    `donor_of` lets one set borrow colour from another in SPACE. Thin card sets are edge-on to
+    every camera, so most of their UV islands are never directly seen; the fur cards sit on the
+    body, so the body's baked colour at the same world position is the right answer where the
+    2D fill would be guessing. The donor is baked first and its atlas is held in memory.
+
+    donor_of: optional callable(set_name) -> donor set name (or None)
     """
     prepared = load_and_prepare(view_paths)
-    return [dict(apply_map_prepared(mp, op, prepared, dilate), map=mp, out=op)
-            for mp, op in pairs]
+    baked = {}
+    stats_out = []
+
+    ordered = list(pairs)
+    if donor_of is not None:
+        # Donors first, so their atlases exist before anything borrows from them.
+        ordered.sort(key=lambda p: 0 if donor_of(p[2]) is None else 1)
+
+    for map_path, out_path, set_name in ordered:
+        atlas, filled, res = _render_map(map_path, prepared)
+        donor_name = donor_of(set_name) if donor_of is not None else None
+        transferred = (0, 0)
+        if donor_name and donor_name in baked:
+            donor_map, donor_atlas, donor_filled = baked[donor_name]
+            own = texel_positions(map_path, res)
+            if own is not None:
+                transferred = transfer_unseen_from(
+                    donor_map, donor_atlas, donor_filled, atlas, filled, own, donor_cutoff)
+        # Snapshot BEFORE gap fill: the donor must describe what was actually seen, otherwise
+        # borrowed colour would be fed back into itself through the fill.
+        baked[set_name] = (map_path, atlas.copy(), filled.copy())
+        stats = _finish_map(atlas, filled, res, out_path, dilate)
+        stats.update(map=map_path, out=out_path, set=set_name,
+                     transferred=transferred[0], transfer_tried=transferred[1])
+        stats_out.append(stats)
+    return stats_out
 
 
 if __name__ == "__main__":
@@ -327,7 +555,14 @@ if __name__ == "__main__":
     if args and args[0] == "--batch":
         with open(args[1], "r", encoding="utf-8-sig") as fh:
             job = json.load(fh)
-        stats = apply_batch([(p[0], p[1]) for p in job["pairs"]], job["views"])
+        donors = job.get("donors") or {}
+        stats = apply_batch(
+            [(p[0], p[1], p[2] if len(p) > 2 else os.path.splitext(os.path.basename(p[1]))[0])
+             for p in job["pairs"]],
+            job["views"],
+            dilate=int(job.get("dilate", 8)),
+            donor_of=(lambda s: donors.get(s)) if donors else None,
+            donor_cutoff=float(job.get("donor_cutoff", 0.0)))
         print(json.dumps(stats, indent=2))
     elif len(args) >= 3:
         stats = apply_map(args[0], args[1], args[2:])

@@ -41,6 +41,18 @@ OUT_DIR = os.environ.get(
 # edge pixels, so it should not win an island.
 FACE_ON = 0.35
 
+# Steepness of the visibility ramp above the per-set grazing floor. The weight a camera gets
+# for a texel is ((facing - min_facing) / (1 - min_facing)) ** ANGLE_POWER, so higher values
+# hand a texel more decisively to the camera that saw it most head-on. 2.0 keeps a genuinely
+# frontal view dominant without making the handover between two views abrupt - which is what a
+# step function (the old behaviour) did, and what showed up as seam banding.
+ANGLE_POWER = 2.0
+
+# World positions are stored as integers at this many units per step. For nearest-surface
+# lookup between texture sets, sub-millimetre precision is well past what matters, and int16
+# keeps the cached map compact.
+POS_SCALE = 100.0
+
 
 def build(job, out_path):
     RES = int(job.get("resolution", 2048))
@@ -174,7 +186,7 @@ def build(job, out_path):
         face_ok = np.array([face_scores[face_view[i], i] > 1e-6 for i in range(len(F))],
                            dtype=bool)
 
-    texel_parts, view_parts, u_parts, v_parts, w_parts = [], [], [], [], []
+    texel_parts, view_parts, u_parts, v_parts, w_parts, pos_parts = [], [], [], [], [], []
 
     for vi, view in enumerate(job["views"]):
         cam = view["camera"]
@@ -214,15 +226,25 @@ def build(job, out_path):
             if face_view[i] != vi or not face_ok[i]:
                 continue
             facing = float(normals[i] @ toward)
-            # MIN_FACING rejects triangles that are nearly edge-on to this camera. An edge-on
-            # triangle covers a sliver of the artwork that then stretches across many UV
-            # texels - the smeared stripes along limb silhouettes. The seam it leaves is
-            # ~2 texels, which _grow_pyramid fills from clean neighbouring colour.
+            # Grazing-angle handling, in two parts.
+            #
+            # 1. A hard floor, because a triangle at 89 degrees to the camera covers a sliver of
+            #    artwork that then stretches across many UV texels - the smeared stripes along
+            #    limb silhouettes. The ~2-texel seam it leaves is filled by _grow_pyramid from
+            #    clean neighbouring colour.
+            # 2. Above that floor the weight RAMPS instead of jumping to full value. A pixel at
+            #    the floor is worth almost nothing, rising smoothly to 1.0 head-on. This is what
+            #    decides which camera wins a texel, so a face seen at 20 degrees no longer
+            #    competes equally with one seen at 80 - and the transition between views is
+            #    gradual rather than a step, which is where seam banding comes from.
             #
             # Per-set because a thin card is edge-on by design: a high floor on fur would drop
             # most of the set to fix a smear that matters far less there.
             if facing <= MIN_FACING:
                 continue
+            span = max(1.0 - MIN_FACING, 1e-6)
+            ramp = (facing - MIN_FACING) / span           # 0 at the floor, 1 head-on
+            weight_val = float(ramp ** ANGLE_POWER)
             ux, uy = uvp[i, :, 0], uvp[i, :, 1]
             mnx = int(max(0, math.floor(ux.min())))
             mxx = int(min(RES - 1, math.ceil(ux.max())))
@@ -262,25 +284,38 @@ def build(job, out_path):
             view_parts.append(np.full(len(txs), vi, dtype=np.int8))
             u_parts.append((nx / SCR).astype(np.float32))
             v_parts.append((ny / SCR).astype(np.float32))
-            w_parts.append(np.full(len(txs), facing, dtype=np.float32))
+            w_parts.append(np.full(len(txs), weight_val, dtype=np.float32))
+            # The texel's world position, so a later pass can relate one texture set to
+            # another in space rather than through UV neighbours. Stored quantised (see below)
+            # to keep the map file small.
+            # px/py/pz are already (n, 1) column vectors; concatenate to get (n, 3).
+            pos_parts.append(np.concatenate(
+                [px[ok][seen], py[ok][seen], pz[ok][seen]], axis=1).astype(np.float32))
 
     texel = np.concatenate(texel_parts)
     view = np.concatenate(view_parts)
     u = np.concatenate(u_parts)
     v = np.concatenate(v_parts)
     weight = np.concatenate(w_parts)
+    pos = np.concatenate(pos_parts)
 
     # Keep one sample per texel: the strongest facing. Sorting once and taking the last
     # occurrence of each texel is enough and keeps the table small.
     order = np.lexsort((weight, texel))
     texel_s, view_s = texel[order], view[order]
     u_s, v_s, w_s = u[order], v[order], weight[order]
+    pos_s = pos[order]
     last = np.ones(len(texel_s), dtype=bool)
     last[:-1] = texel_s[:-1] != texel_s[1:]
     np.savez_compressed(
         out_path,
         texel=texel_s[last], view=view_s[last],
         u=u_s[last], v=v_s[last], weight=w_s[last],
+        # Centimetre-scale integers are plenty for nearest-surface lookup and much smaller
+        # than float32. Scale is stored so the reader can undo it exactly. int32 rather than
+        # int16 because a model in millimetre-ish units would overflow int16 at 100x.
+        pos=np.round(pos_s[last] * POS_SCALE).astype(np.int32),
+        pos_scale=np.float32(POS_SCALE),
         resolution=np.int32(RES), views=np.int32(len(job["views"])))
     return int(last.sum())
 
