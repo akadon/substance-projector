@@ -233,6 +233,12 @@ def artwork_box(rgb):
 
 
 # ------------------------------------------------------------------ edge bleed
+# Painter's viewport background, measured on the raw captures: every corner reads exactly
+# (36,36,36) and 85.8% of pixels sit at that value. Background fill must match it so the
+# padding is invisible under the alpha and merges with the render.
+SCENE_BG = 36.0
+
+
 def shift_bounded(a, dy, dx):
     h, w = a.shape[:2]
     out = np.zeros_like(a)
@@ -244,21 +250,25 @@ def shift_bounded(a, dy, dx):
     return out
 
 
-def bleed_edges(rgb, subject, iterations=12):
-    """Push artwork colour outward until *every* pixel holds real colour.
+def bleed_edges(rgb, subject, radius=48):
+    """Extend artwork colour a bounded distance past the silhouette.
 
     The artwork's contour routinely sits a few pixels inside or outside the 3D
-    silhouette. Without this the projection shows a light or dark rim at every
-    model edge - and worse, any pixel left unfilled stays pure black, which is what
-    blackened the hind paws where the reference silhouette extended past the artwork's
-    drawing.
+    silhouette. Without any bleed the projection shows a light or dark rim at every
+    model edge, and pixels left pure black blackened the hind paws where the reference
+    silhouette extended past the drawing.
 
-    Filling is done coarse-to-fine on a downscaled copy until no pixel is empty, so
-    the reach is unlimited rather than bounded by a fixed iteration count, then
-    refined at full resolution and the true foreground restored on top.
+    The reach is BOUNDED on purpose. An earlier version iterated until every pixel held
+    colour, which flooded the entire canvas outward from the subject: the result was
+    long horizontal streaks across the background, and subject colour bleeding
+    arbitrarily far from where it belonged. Anything beyond `radius` is filled with the
+    subject's median colour instead - neutral, never black, never a streak.
+
+    `radius` is in full-resolution pixels and is generous for a silhouette mismatch
+    (the observed misalignment is single-digit pixels).
     """
     h, w = subject.shape
-    scale = 8
+    scale = 4
     sh, sw = max(1, h // scale), max(1, w // scale)
 
     small_rgb = np.asarray(
@@ -270,9 +280,14 @@ def bleed_edges(rgb, subject, iterations=12):
     col = small_rgb * small_mask[..., None]
     filled = small_mask.copy()
 
-    # Iterate until everything is filled; each pass grows one pixel, so this can
-    # never leave a black hole regardless of how far the silhouette differs.
-    while not filled.all():
+    # Everything beyond the bleed gets the SCENE background, not the subject's colour.
+    # Using the subject median painted the whole canvas pale grey and left a stair-stepped
+    # halo at the silhouette; the background must stay dark so it is invisible under the
+    # alpha and indistinguishable from the render it sits on.
+    background = np.array([SCENE_BG, SCENE_BG, SCENE_BG], dtype=np.float32)
+
+    passes = max(1, int(round(radius / float(scale))))
+    for _ in range(passes):
         acc = np.zeros_like(col)
         cnt = np.zeros(filled.shape, dtype=np.float32)
         for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -284,6 +299,21 @@ def bleed_edges(rgb, subject, iterations=12):
             break
         col[todo] = acc[todo] / cnt[todo][..., None]
         filled[todo] = True
+
+    # Whatever the bounded bleed did not reach gets the neutral fill, so no pixel is
+    # black and no colour is stretched across the background.
+    remaining = ~filled
+    if remaining.any():
+        col[remaining] = background
+
+    # The bleed grows on a coarse grid, so handing the cut straight to LANCZOS leaves a
+    # visible stair-stepped halo at the silhouette. One 3x3 box blur at this scale smooths
+    # the step into a soft ramp; it is far cheaper than bleeding at full resolution.
+    for _ in range(2):
+        acc = np.zeros_like(col)
+        for dy, dx in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+            acc += shift_bounded(col, dy, dx)
+        col = acc / 5.0
 
     grown = np.asarray(Image.fromarray(
         np.clip(col, 0, 255).astype(np.uint8), "RGB").resize((w, h), Image.LANCZOS))
@@ -503,18 +533,22 @@ def align_view(art_rgb, session, pose, out_path):
 
     # ALPHA_DILATE pushes the alpha a few pixels past the pasted rectangle, and the
     # canvas there is still zero-filled - which shows up as black pixels *inside* the
-    # alpha and blackens the model's rim. Extend the paste's edge colour outward
-    # across the whole canvas before the alpha is applied.
+    # alpha and blackens the model's rim. Give it a short halo of paste colour, then a
+    # neutral fill, before the alpha is applied.
     pasted = np.zeros((CANVAS, CANVAS), dtype=bool)
     paste_clipped(pasted, np.ones((new_h, new_w), dtype=bool), px, py)
     if not pasted.all():
+        # Bounded, for the same reason as bleed_edges: filling to completion smeared
+        # artwork colour across the whole canvas as long streaks. A neutral fill beyond a
+        # short halo is correct, because the alpha mask only exposes the subject anyway.
         col_small = np.asarray(Image.fromarray(canvas[:, :, :3], "RGB").resize(
             (CANVAS // 8, CANVAS // 8), Image.BOX)).astype(np.float32)
         mask_small = np.asarray(Image.fromarray(
             (pasted * 255).astype(np.uint8), "L").resize(
             (CANVAS // 8, CANVAS // 8), Image.BOX)) > 64
         filled = mask_small.copy()
-        while not filled.all():
+        neutral = np.array([SCENE_BG, SCENE_BG, SCENE_BG], dtype=np.float32)
+        for _ in range(6):
             acc = np.zeros_like(col_small)
             cnt = np.zeros(filled.shape, dtype=np.float32)
             for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -526,6 +560,8 @@ def align_view(art_rgb, session, pose, out_path):
                 break
             col_small[todo] = acc[todo] / cnt[todo][..., None]
             filled[todo] = True
+        if (~filled).any():
+            col_small[~filled] = neutral
         grown_canvas = np.asarray(Image.fromarray(
             np.clip(col_small, 0, 255).astype(np.uint8), "RGB").resize(
             (CANVAS, CANVAS), Image.LANCZOS))
