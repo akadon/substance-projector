@@ -1587,6 +1587,224 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
     return applied
 
 
+# ------------------------------------------------------------- mcp surface
+# Everything below runs without the dock widget. The MCP server calls these; the panel
+# calls the same functions, so there is exactly one implementation of each pipeline and a
+# fix here reaches both entry points.
+#
+# These are deliberately plain module functions, not panel methods: the panel object only
+# exists once start_plugin() has run, and an MCP request must work whether or not the user
+# ever opened the dock.
+
+
+def mcp_project_state():
+    """What the MCP caller needs before it can ask a useful question."""
+    try:
+        if not sp_project.is_open():
+            return {"open": False, "texture_sets": [], "session": None}
+    except Exception:
+        return {"open": False, "texture_sets": [], "session": None}
+
+    names = []
+    try:
+        names = [t.name for t in sp_textureset.all_texture_sets()]
+    except Exception:
+        traceback.print_exc()
+
+    session_path = SESSION_DIR / "session.json"
+    session = None
+    if session_path.exists():
+        try:
+            meta = json.loads(session_path.read_text(encoding="utf-8"))
+            # Only report what a caller can act on. The poses are large; the caller needs
+            # to know a capture exists and which project it belongs to.
+            session = {
+                "project_uuid": meta.get("project_uuid"),
+                "poses": sorted(meta.get("poses", {})),
+                "contact_sheet": meta.get("contact_sheet"),
+                "model_size": meta.get("model_size"),
+                "panel_margin_ok": meta.get("panel_margin_ok", True),
+            }
+        except Exception:
+            traceback.print_exc()
+
+    return {
+        "open": True,
+        "name": _safe_call(sp_project.name),
+        "path": _safe_call(sp_project.file_path),
+        "texture_sets": names,
+        "projection_sets": _projection_sets(names),
+        "session": session,
+        "desktop_dir": str(_desktop_dir()),
+    }
+
+
+def _safe_call(fn):
+    try:
+        value = fn()
+        return str(value) if value is not None else None
+    except Exception:
+        return None
+
+
+def mcp_capture(white_base=True, size=1024):
+    """Capture front/back/left at fixed poses and build the contact sheet.
+
+    Same code path as the panel's Capture button. Returns the paths, because the caller
+    (Gemini) has to send those images to an image model or show them to the user.
+    """
+    if not sp_project.is_open():
+        raise RuntimeError("No project is open in Substance Painter.")
+
+    bounds = _find_clean_model_bounds()
+    scene = _scene_bounds()
+    cam = sp_display.Camera.get_default_camera()
+    original = {
+        "position": list(cam.position),
+        "rotation": list(cam.rotation),
+        "projection_type": cam.projection_type,
+        "orthographic_height": cam.orthographic_height,
+        "field_of_view": cam.field_of_view,
+    }
+
+    raw_dir = SESSION_DIR / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    poses = {}
+    raw_paths = {}
+    sets = _projection_sets([t.name for t in sp_textureset.all_texture_sets()])
+    try:
+        if white_base:
+            for set_name in sets:
+                try:
+                    stack = sp_textureset.TextureSet.from_name(set_name).get_stack()
+                    _insert_colour_fill(stack, "Projector Capture Clay %s" % set_name,
+                                        0.88, matte=True)
+                except Exception:
+                    traceback.print_exc()
+
+        _force_3d_viewport()
+
+        # Front, back, left only. Right is mirrored from left by align_views.
+        for pose in (POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES):
+            spec = _pose_camera_spec(pose, bounds["model_center"],
+                                     bounds["model_size"], scene["radius"])
+            cam.position = list(spec["position"])
+            cam.rotation = list(spec["rotation"])
+            cam.projection_type = sp_display.CameraProjectionType.Orthographic
+            cam.orthographic_height = spec["orthographic_height"]
+
+            path = raw_dir / ("raw_%s.png" % pose)
+            if not _capture_viewport_exact(str(path), size, size):
+                raise RuntimeError("capture failed for %s" % pose)
+            poses[pose] = spec
+            raw_paths[pose] = str(path)
+    finally:
+        # The clay exists only for the capture. Sweep every set, not just the projected
+        # ones: a stale clay layer on Fluff survived a previous run for exactly that reason.
+        for set_name in [t.name for t in sp_textureset.all_texture_sets()]:
+            try:
+                stack = sp_textureset.TextureSet.from_name(set_name).get_stack()
+                for node in list(sp_layerstack.get_root_layer_nodes(stack)):
+                    if node.get_name().startswith("Projector Capture Clay "):
+                        sp_layerstack.delete_node(node)
+            except Exception:
+                traceback.print_exc()
+        cam.position = original["position"]
+        cam.rotation = original["rotation"]
+        cam.projection_type = original["projection_type"]
+        cam.orthographic_height = original["orthographic_height"]
+        cam.field_of_view = original["field_of_view"]
+
+    param = {
+        "out_dir": str(SESSION_DIR),
+        "raw": raw_paths,
+        "scene_center": scene["center"],
+        "scene_radius": scene["radius"],
+        "model_center": bounds["model_center"],
+        "model_size": bounds["model_size"],
+        "baked_group": bounds.get("group"),
+        "project_uuid": str(sp_project.get_uuid()),
+        "desktop_dir": str(_desktop_dir()),
+        "poses": poses,
+    }
+    param_path = SESSION_DIR / "pose_prep_param.json"
+    param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+
+    python_exe = _find_system_python()
+    if not python_exe:
+        raise RuntimeError(
+            "No Python with numpy+PIL found - set 'python_exe' in substance_projector.json.")
+    done = subprocess.run([python_exe, str(_worker("pose_prep.py")), str(param_path)],
+                          capture_output=True, text=True, env=_worker_env())
+    if done.returncode != 0:
+        raise RuntimeError("pose_prep failed: %s" % done.stderr[-800:])
+
+    session = json.loads((SESSION_DIR / "session.json").read_text(encoding="utf-8"))
+    views = {}
+    for key in ("contact_sheet", "turnaround"):
+        value = session.get(key)
+        if value and Path(value).exists():
+            views[key] = str(value)
+    return {
+        "contact_sheet": session.get("contact_sheet"),
+        "desktop": str(_desktop_dir()),
+        "views": views,
+        "raw": raw_paths,
+        "poses": sorted(poses),
+        "model_size": session.get("model_size"),
+        "panel_margin_ok": session.get("panel_margin_ok", True),
+    }
+
+
+def mcp_apply(sheet_path, sets=None):
+    """Run a dropped artwork sheet through align + bake onto the model.
+
+    This is the step Gemini must ask about before calling: it replaces the plugin's layers
+    on every projected set.
+    """
+    if not sp_project.is_open():
+        raise RuntimeError("No project is open in Substance Painter.")
+    sheet = Path(sheet_path)
+    if not sheet.exists():
+        raise RuntimeError("Image not found: %s" % sheet_path)
+
+    if not (SESSION_DIR / "session.json").exists():
+        raise RuntimeError("No capture session - run the capture step first.")
+
+    available = [t.name for t in sp_textureset.all_texture_sets()]
+    if sets:
+        unknown = [s for s in sets if s not in available]
+        if unknown:
+            raise RuntimeError("Unknown texture set(s): %s. Available: %s"
+                               % (", ".join(unknown), ", ".join(available)))
+        chosen = _projection_sets(sets)
+    else:
+        chosen = _projection_sets(available)
+    if not chosen:
+        raise RuntimeError("No texture set to paint (all sets are excluded, e.g. Eyes).")
+
+    param = {
+        "session": str(SESSION_DIR / "session.json"),
+        "out_dir": str(SESSION_DIR),
+        "dropped": [str(sheet)],
+        "single_pose": POSE_BY_ANGLE[0],
+    }
+    param_path = SESSION_DIR / "align_param.json"
+    param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+
+    if not _run_align(param_path):
+        raise RuntimeError("align_views failed - see latest_session for details.")
+
+    applied = _apply_multiview(chosen, SESSION_DIR)
+    mode = "baked"
+    if not applied:
+        applied = _apply_views(SESSION_DIR, chosen, use_white_base=False)
+        mode = "projected"
+
+    return {"applied": applied, "mode": mode, "sets": chosen, "sheet": str(sheet)}
+
+
 # ------------------------------------------------------------------ image model api
 # Calls the configured image-generation endpoint (currently Google's generateContent API;
 # DEFAULT_MODEL names the model). Swapping providers means replacing this one function.
@@ -1796,119 +2014,14 @@ class ProjectorPanel(QtWidgets.QWidget):
             self._unbusy()
 
     def _capture_impl(self):
-        bounds = _find_clean_model_bounds()
-        scene = _scene_bounds()
-
-        cam = sp_display.Camera.get_default_camera()
-        original = {
-            "position": list(cam.position),
-            "rotation": list(cam.rotation),
-            "projection_type": cam.projection_type,
-            "orthographic_height": cam.orthographic_height,
-            "field_of_view": cam.field_of_view,
-        }
-
-        raw_dir = SESSION_DIR / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-
-        poses = {}
-        raw_paths = {}
-        clay_layers = []
-        try:
-            # Give the repaint a neutral clay turnaround instead of the old brown paint.
-            # Two reasons: it stops the artwork inheriting the previous design, and
-            # the dark claws/muzzle (RGB ~30-42) no longer merge into Painter's
-            # (36,36,36) background, so the silhouette mask keeps its toes.
-            # 0.88 rather than pure white, so surface shading and AO stay readable.
-            if self.white_base_check.isChecked():
-                for set_name in _projection_sets(self._selected_sets() or
-                                                 self._texture_set_names()):
-                    try:
-                        texset = sp_textureset.TextureSet.from_name(set_name)
-                        # No set_active_stack here: each switch costs 1.6-10.5 s of texture
-                        # rebuild, and on capture this ran twice per set (insert + cleanup).
-                        stack = texset.get_stack()
-                        clay_layers.append(
-                            _insert_colour_fill(stack, "Projector Capture Clay %s" % set_name,
-                                                0.88, matte=True))
-                    except Exception:
-                        traceback.print_exc()
-
-            # The capture must come from the 3D view, or it renders the flat UV
-            # atlas instead of the model.
-            _force_3d_viewport()
-
-            # Capture only the three real angles. Right is derived by mirroring in
-            # align_views, not captured here.
-            for pose in (POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES):
-                spec = _pose_camera_spec(
-                    pose, bounds["model_center"], bounds["model_size"],
-                    scene["radius"])
-                cam.position = list(spec["position"])
-                cam.rotation = list(spec["rotation"])
-                cam.projection_type = sp_display.CameraProjectionType.Orthographic
-                cam.orthographic_height = spec["orthographic_height"]
-
-                path = raw_dir / ("raw_%s.png" % pose)
-                if not _capture_viewport_exact(str(path), 1024, 1024):
-                    raise RuntimeError("capture failed for %s" % pose)
-                poses[pose] = spec
-                raw_paths[pose] = str(path)
-        finally:
-            # The clay is only for the capture; it must never be left on the model.
-            # Sweep every set that could have received one, not just the ones taken
-            # from the checkbox - a stale clay layer on Fluff survived once because
-            # cleanup only covered the selected sets.
-            for set_name in self._texture_set_names():
-                try:
-                    texset = sp_textureset.TextureSet.from_name(set_name)
-                    # No set_active_stack: the stack object works directly, and switching
-                    # here added a full rebuild per set to every capture.
-                    stack = texset.get_stack()
-                    for node in list(sp_layerstack.get_root_layer_nodes(stack)):
-                        if node.get_name().startswith("Projector Capture Clay "):
-                            sp_layerstack.delete_node(node)
-                except Exception:
-                    traceback.print_exc()
-            cam.position = original["position"]
-            cam.rotation = original["rotation"]
-            cam.projection_type = original["projection_type"]
-            cam.orthographic_height = original["orthographic_height"]
-            cam.field_of_view = original["field_of_view"]
-
-        param = {
-            "out_dir": str(SESSION_DIR),
-            "raw": raw_paths,
-            "scene_center": scene["center"],
-            "scene_radius": scene["radius"],
-            "model_center": bounds["model_center"],
-            "model_size": bounds["model_size"],
-            "baked_group": bounds.get("group"),
-            "project_uuid": str(sp_project.get_uuid()),
-            "desktop_dir": str(_desktop_dir()),
-            "poses": poses,
-        }
-        param_path = SESSION_DIR / "pose_prep_param.json"
-        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
-
-        python_exe = _find_system_python()
-        if not python_exe:
-            raise RuntimeError(
-                "No Python with numpy+PIL found - set 'python_exe' in "
-                "substance_projector.json.")
-        script = _worker("pose_prep.py")
-        done = subprocess.run([python_exe, str(script), str(param_path)],
-                              capture_output=True, text=True, env=_worker_env())
-        if done.returncode != 0:
-            raise RuntimeError("pose_prep fehlgeschlagen: %s" % done.stderr[-800:])
-
+        """Panel entry point. The work lives in mcp_capture so the MCP server shares it."""
+        result = mcp_capture(white_base=self.white_base_check.isChecked())
         self._session = json.loads(
             (SESSION_DIR / "session.json").read_text(encoding="utf-8"))
-        sheet = self._session.get("contact_sheet")
-
-        note = "" if self._session.get("panel_margin_ok", True) else \
+        note = "" if result.get("panel_margin_ok", True) else \
             "\nAchtung: Subjekt beruehrt den Panelrand."
-        self._status("Contact-Sheet auf dem Desktop: %s%s" % (sheet, note))
+        self._status("Contact-Sheet auf dem Desktop: %s%s"
+                     % (result.get("contact_sheet"), note))
 
     # -------------------------------------------------------------- drop
     def _on_paste(self):
@@ -1948,38 +2061,20 @@ class ProjectorPanel(QtWidgets.QWidget):
             self._unbusy()
 
     def _drop_impl(self, paths):
-        if not (SESSION_DIR / "session.json").exists():
-            raise RuntimeError("Capture the 3 poses first.")
+        """Panel entry point. The work lives in mcp_apply so the MCP server shares it."""
         selected = self._selected_sets()
         if not selected:
             raise RuntimeError("No texture set selected.")
 
-        param = {
-            "session": str(SESSION_DIR / "session.json"),
-            "out_dir": str(SESSION_DIR),
-            "dropped": paths,
-            "single_pose": POSE_BY_ANGLE[0],
-        }
-        param_path = SESSION_DIR / "align_param.json"
-        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
-
-        # Align, unless this exact sheet was already aligned (cached by content hash).
-        if not _run_align(param_path):
-            raise RuntimeError("align_views fehlgeschlagen.")
-
-        # Bake a single multi-view atlas per set. This is the quality path: per texel it
-        # takes the camera that saw that surface most directly, so there is no planar
-        # smear and no seam banding between stacked views.
-        applied = _apply_multiview(selected, SESSION_DIR)
-        if applied:
-            self._status("Baked: %s" % ", ".join(applied))
-            return
-
-        # Fallback: without system Python there is no bake, so fall back to the stacked
-        # planar layers. Worse, but it still gets the artwork onto the model.
-        applied = _apply_views(SESSION_DIR, selected,
-                               use_white_base=self.white_base_check.isChecked())
-        self._status("Projected (no bake): %s" % ", ".join(applied))
+        # The panel can drop several sheets at once; the pipeline aligns one sheet per run,
+        # so take the first and report the rest as ignored rather than silently dropping
+        # them (that used to look like a successful multi-image apply).
+        primary = paths[0]
+        result = mcp_apply(primary, selected)
+        verb = "Baked" if result["mode"] == "baked" else "Projected (no bake)"
+        extra = "" if len(paths) <= 1 else \
+            " - only the first of %d images was used" % len(paths)
+        self._status("%s: %s%s" % (verb, ", ".join(result["applied"]), extra))
 
     # --------------------------------------------------------------- api
     def _on_generate(self, image_path):
