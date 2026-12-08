@@ -1,0 +1,1911 @@
+"""Substance Projector for Substance 3D Painter 12.x.
+
+Capture three fixed orthographic poses (front / left / back) of the assembled model,
+write them to the Desktop as one contact sheet, and project the returned artwork back
+onto the mesh as live Planar fill layers.
+
+Keyless mode only writes the contact sheet to the Desktop. It does not touch the
+clipboard and does not call any API.
+
+Projection maths (verified against Painter 12.1.5):
+`Projection3DParams` is normalised against the scene bounding box, not world metres.
+`offset = (target - box.center) / box.radius`,
+`scale = extent / (2 * box.radius)`.
+"""
+
+import base64
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import PySide6.QtCore as QtCore
+import PySide6.QtGui as QtGui
+import PySide6.QtWidgets as QtWidgets
+
+import substance_painter.display as sp_display
+import substance_painter.colormanagement as sp_colormanagement
+import substance_painter.export as sp_export
+import substance_painter.layerstack as sp_layerstack
+import substance_painter.project as sp_project
+import substance_painter.resource as sp_resource
+import substance_painter.textureset as sp_textureset
+import substance_painter.ui as sp_ui
+
+CONFIG_FILE = Path(__file__).with_suffix(".json")
+DEFAULT_MODEL = "gemini-2.5-flash-image"
+WORK_DIR = Path(tempfile.gettempdir()) / "gemini_projector"
+SESSION_DIR = WORK_DIR / "latest_session"
+# Where an image pasted or dragged straight out of a browser is written, since the pipeline
+# is path-based end to end.
+CLIP_DIR = WORK_DIR / "clipboard"
+
+# Geometry and framing instructions only. The design brief is the user's to write -
+# colours, fur, markings, accessories all belong in their own prompt, not baked in
+# here. This text says nothing about what the character should look like.
+PROMPT = (
+    "Repaint this creature. "
+    "The image has three panels: left = front view, middle = left side view, "
+    "right = back view. All three figures are aligned at the same height. "
+    "Keep the exact silhouette, pose, camera framing and panel layout of each view - "
+    "do not move, resize, crop, add or remove anything. "
+    "The design must be seamless across all three views. "
+    "Paint flat, soft, evenly lit base colour: no harsh cast shadows, no rim lighting, "
+    "no specular highlights. "
+    "Output the same three panels side by side, same overall size, solid #242424 dark "
+    "grey background, no borders and no divider lines."
+)
+
+# ---- Three captures, four projected views --------------------------------
+# Eight angles were tried and measured worse, not better: with only three pieces of
+# artwork each was reused across 2-3 views, overlapping duplicates disagreed and the
+# exported texture went from 2.9% near-black to 6.9 / 16.2 / 20.5 / 33.4% depending
+# on the culling angle. Three captures with one artwork each is what measured best.
+#
+# Right is never captured - it is the left image mirrored, as requested. Without it
+# the right flank has no view at all and shows only the white base.
+CAPTURE_ANGLES = (0, 90, 180)
+POSE_BY_ANGLE = {0: "view000", 90: "view090", 180: "view180"}
+POSE_ANGLE = {"view000": 0.0, "view090": 90.0, "view180": 180.0,
+              "view270": 270.0}
+
+# Projection order, BOTTOM of the stack first. insert_fill places each layer at index
+# 0, so the last name here ends up on top. Front must win over back: an earlier order
+# put Back on top, which painted the rear view across the face.
+LAYER_ORDER = ("view270", "view090", "view180", "view000")
+
+# Culling. The spine ridge and the belly sit at exactly 90 degrees to a horizontal
+# camera, so the flank views must reach past 90 or the back and underbelly are left
+# unpainted (that was the brown stripe). Front and back stay narrower and harder so
+# they only cover their own faces.
+GRAZING_CULL = 68.0
+GRAZING_HARDNESS = 0.40
+LAYER_ANGLES = {}
+for _pose, _angle in POSE_ANGLE.items():
+    LAYER_ANGLES[_pose] = {
+        "body": GRAZING_CULL,
+        "fluff": GRAZING_CULL + 7.0,
+        "hardness": GRAZING_HARDNESS,
+        "enabled": True,
+        "angle_deg": _angle,
+    }
+# Both flank views need the wider cone: each is the only view that reaches its side
+# of the spine ridge and belly, and those sit at exactly 90 degrees.
+for _pose in ("view090", "view270"):
+    LAYER_ANGLES[_pose]["body"] = 95.0
+    LAYER_ANGLES[_pose]["fluff"] = 105.0
+    LAYER_ANGLES[_pose]["hardness"] = 0.70
+
+# Painter's planar rotation is applied about Y, so a yaw beyond 180 is written as
+# the equivalent negative angle (270 -> -90).
+LAYER_YAW = dict(POSE_ANGLE)
+LAYER_ROTATION = {
+    _pose: [0.0, float(_angle if _angle <= 180 else _angle - 360), 0.0]
+    for _pose, _angle in POSE_ANGLE.items()
+}
+
+_plugin_widget = None
+_plugin_dock = None
+_plugin_action = None
+
+
+# --------------------------------------------------------------------- config
+def _load_config():
+    if CONFIG_FILE.exists():
+        try:
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            traceback.print_exc()
+    return {}
+
+
+def _save_config(data):
+    try:
+        CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        traceback.print_exc()
+
+
+def _desktop_dir():
+    return Path(os.path.expanduser("~")) / "Desktop"
+
+
+_CACHED_PYTHON = None
+
+# Variables that would make an external interpreter inherit Painter's embedded environment.
+# Painter does NOT currently set any of them - verified live: os.environ contains neither
+# PYTHONHOME nor PYTHONPATH, and a child launched from Painter reports home=None, path=None.
+# Stripping them is therefore precautionary, not a fix for an observed failure: the embedded
+# runtime is CPython 3.13 while the workers run 3.12, and if a future Painter release (or a
+# different install) started exporting either one, every worker would fail to import its own
+# standard library with an error that looks like a broken script rather than a broken env.
+_PYTHON_ENV_STRIP = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
+
+
+def _worker_env():
+    """Environment for a child Python: this process's, minus the embedded-runtime overrides."""
+    env = dict(os.environ)
+    for key in _PYTHON_ENV_STRIP:
+        env.pop(key, None)
+    return env
+
+
+def _find_system_python():
+    """Locate a Python that has numpy and PIL.
+
+    Painter's own interpreter has neither, and `sys.executable` is the
+    Painter binary - probing it would launch a second copy of the application. Skip both.
+
+    The result is cached in a module global. Without that, every drop probed each candidate
+    with `py -c "import numpy, PIL"`, costing 0.5-0.8 s per call and this is called from both
+    _run_align and _fast_apply_maps.
+    """
+    global _CACHED_PYTHON
+    if _CACHED_PYTHON is not None:
+        return _CACHED_PYTHON
+
+    config = _load_config()
+    configured = config.get("python_exe")
+    if configured and Path(configured).exists():
+        _CACHED_PYTHON = configured
+        return configured
+
+    candidates = ["python", "python3", "py"]
+    launcher = shutil.which("py")
+    if launcher:
+        candidates.insert(0, launcher)
+
+    own = Path(sys.executable).resolve() if sys.executable else None
+    for candidate in candidates:
+        try:
+            if own is not None and Path(candidate).exists():
+                if Path(candidate).resolve() == own:
+                    continue
+            probe = subprocess.run(
+                [candidate, "-c", "import numpy, PIL; print('ok')"],
+                capture_output=True, text=True, timeout=60, env=_worker_env())
+            if probe.returncode == 0 and "ok" in probe.stdout:
+                _CACHED_PYTHON = candidate
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
+# ------------------------------------------------------------- model bounds
+def _parse_obj_groups(path):
+    """Group faces and UVs from an OBJ, in pure Python (Painter has no numpy)."""
+    verts = []
+    uvs = []
+    groups = {}
+    order = []
+    current = ""
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(("g ", "o ")):
+                current = line.split(None, 1)[1].strip()
+                if current not in groups:
+                    groups[current] = []
+                    order.append(current)
+            elif line.startswith("v "):
+                parts = line.split()
+                verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif line.startswith("vt "):
+                parts = line.split()
+                uvs.append((float(parts[1]), float(parts[2])))
+            elif line.startswith("f "):
+                vi, ti = [], []
+                for token in line.split()[1:]:
+                    pieces = token.split("/")
+                    vi.append(int(pieces[0]) - 1)
+                    ti.append(int(pieces[1]) - 1 if len(pieces) > 1 and pieces[1] else -1)
+                for k in range(1, len(vi) - 1):
+                    groups.setdefault(current, []).append(
+                        (vi[0], vi[k], vi[k + 1], ti[0], ti[k], ti[k + 1]))
+    return verts, uvs, groups, order
+
+
+def _uv_coverage(uvs, faces, res=128):
+    """Fraction of UV space a group's triangles occupy.
+
+    The real body was authored against the texture set, so its islands fill more
+    UV space than an exploded duplicate does. This is what tells them apart.
+    """
+    if not faces:
+        return 0.0
+    covered = set()
+    for f in faces:
+        a, b, c = uvs[f[3]], uvs[f[4]], uvs[f[5]]
+        if a[0] < 0 or b[0] < 0 or c[0] < 0:
+            continue
+        ax, bx, cx = a[0] * (res - 1), b[0] * (res - 1), c[0] * (res - 1)
+        ay, by, cy = a[1] * (res - 1), b[1] * (res - 1), c[1] * (res - 1)
+        x0 = max(0, int(min(ax, bx, cx)))
+        x1 = min(res - 1, int(max(ax, bx, cx)) + 1)
+        y0 = max(0, int(min(ay, by, cy)))
+        y1 = min(res - 1, int(max(ay, by, cy)) + 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(den) < 1e-12:
+            continue
+        for gy in range(y0, y1 + 1):
+            for gx in range(x0, x1 + 1):
+                if (gx, gy) in covered:
+                    continue
+                qx, qy = gx + 0.5, gy + 0.5
+                l0 = ((by - cy) * (qx - cx) + (cx - bx) * (qy - cy)) / den
+                l1 = ((cy - ay) * (qx - cx) + (ax - cx) * (qy - cy)) / den
+                l2 = 1.0 - l0 - l1
+                if l0 >= -0.02 and l1 >= -0.02 and l2 >= -0.02:
+                    covered.add((gx, gy))
+    return len(covered) / float(res * res)
+
+
+def _find_clean_model_bounds(force=False):
+    """Bounds of the assembled model.
+
+    Choosing it by UV coverage alone is unsafe: `body_low` has MORE faces than the real body
+    (28,788 vs 28,722) and shares its UV space, so an export that lists it first would aim
+    every camera at the exploded duplicate and nobody would notice until the render looked
+    wrong.
+
+    What actually distinguishes the assembled model is that OTHER parts cluster around it:
+    the real body has the eyeballs and the fur cards sitting on it, while the exploded copy
+    sits alone (only its own duplicate fur nearby). So the score is the number of separate
+    groups whose bounding boxes overlap this one, with UV coverage as the tie-break.
+    """
+    uuid = str(sp_project.get_uuid())
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    cache = WORK_DIR / ("bounds_%s.json" % uuid)
+    if cache.exists() and not force:
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        except Exception:
+            traceback.print_exc()
+
+    obj_path = WORK_DIR / ("mesh_%s.obj" % uuid)
+    result = sp_export.export_mesh(str(obj_path), sp_export.MeshExportOption.BaseMesh)
+    status = getattr(result, "status", None)
+    if status is not None and getattr(status, "name", "") not in ("Success", "OK"):
+        raise RuntimeError("mesh export failed: %s" % getattr(result, "message", status))
+
+    verts, uvs, groups, order = _parse_obj_groups(obj_path)
+
+    # Bounding box per candidate group.
+    boxes = {}
+    for name in order:
+        faces = groups.get(name) or []
+        if len(faces) < 200:
+            continue
+        used = set()
+        for f in faces:
+            used.add(f[0])
+            used.add(f[1])
+            used.add(f[2])
+        pts = [verts[i] for i in sorted(used)]
+        lo = [min(p[i] for p in pts) for i in range(3)]
+        hi = [max(p[i] for p in pts) for i in range(3)]
+        boxes[name] = (lo, hi)
+
+    def overlaps(a, b):
+        (alo, ahi), (blo, bhi) = a, b
+        for i in range(3):
+            if ahi[i] < blo[i] or bhi[i] < alo[i]:
+                return False
+        return True
+
+    best_name = None
+    best_key = None
+    centres = [((b[0][i] + b[1][i]) / 2.0 for i in range(3)) for b in boxes.values()]
+    centres = [list(c) for c in centres]
+    median = [sorted(c[i] for c in centres)[len(centres) // 2] for i in range(3)]
+
+    for name in boxes:
+        lo, hi = boxes[name]
+        neighbours = sum(1 for other in boxes if other != name
+                         and overlaps(boxes[name], boxes[other]))
+        coverage = _uv_coverage(uvs, groups[name])
+        # Tie-break by closeness to the median centre of all groups: the assembled body sits
+        # where the parts gather, the exploded copy sits apart. Face count would be a poor
+        # tie-break because body_low has slightly MORE faces than the real body.
+        centre = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
+        drift = sum((centre[i] - median[i]) ** 2 for i in range(3)) ** 0.5
+        key = (neighbours, -drift, coverage)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_name = name
+
+    if best_name is None:
+        raise RuntimeError("no usable mesh group in the export")
+
+    lo, hi = boxes[best_name]
+    best_score = _uv_coverage(uvs, groups[best_name])
+
+    bounds = {
+        "group": best_name,
+        "uv_coverage": round(best_score, 4),
+        "model_center": [(lo[i] + hi[i]) / 2.0 for i in range(3)],
+        "model_size": [hi[i] - lo[i] for i in range(3)],
+    }
+    cache.write_text(json.dumps(bounds, indent=2), encoding="utf-8")
+    return bounds
+
+
+def _scene_bounds():
+    box = sp_project.get_scene_bounding_box()
+    return {
+        "center": [float(v) for v in box.center],
+        "radius": max(float(box.radius), 1e-4),
+        "dimensions": [float(v) for v in box.dimensions],
+    }
+
+
+# ---------------------------------------------------------------------- poses
+# World units per unit of Camera.orthographic_height, measured live on this project:
+# orthographic_height 2.0 gave a 548 px model for a 129.776-unit body, and 4.0 gave
+# 274 px. Both give 121.25 world units per ortho unit, so the relation is exactly
+# linear and ORTHO_UNITS_PER_UNIT holds for any pose.
+ORTHO_UNITS_PER_UNIT = 121.25
+
+# ---- Fixed camera, deliberately not derived from anything at runtime ----------
+# Zoom: one span used to frame the capture, 30% larger than the model's longest axis.
+# A single value is what makes the three panels a true turnaround: ears, eyes and paws
+# land on the same pixel row in every panel, so the repaint has nothing to reinterpret.
+FRAMING_MARGIN = 1.30
+# Orthographic so scale is identical at every depth. With perspective, a muzzle
+# closer to the lens than the hind legs lands at a different scale and no projection
+# offset can undo it.
+#
+# NOTE on spans: this captures with ONE shared orthographic_height (verified in
+# session.json: all poses report 1.972353), so the *model* projects at the same pixel
+# height in every view. But the per-view silhouette masks do not come out equal - the
+# raw ref_boxes are 578 / 652 / 668 px, and the aligned images inherit that spread
+# (1163 / 1311 / 1339 px, 15.1%). The projection therefore has to use each view's own
+# span to match the image it samples, which is what pose_prep's per-pose calibration
+# does. Forcing one span here while the aligned images differ is what produced the
+# 12.9% scale error that put painted eyes on the cheeks.
+CAPTURE_PROJECTION = "orthographic"
+CAPTURE_SIZE = 1024
+
+
+def _pose_camera_spec(pose_name, model_center, model_size, scene_radius):
+    """Deterministic orthographic camera for one pose.
+
+    Orthographic is what this needs to be: `ProjectionMode.Planar` projects along
+    parallel rays, so a perspective capture puts the muzzle at a different scale than
+    the hind legs and no projection offset can undo it. Under a tele-18-degree
+    perspective the reference boxes differed by 18% in height between front and
+    side; orthographic has zero depth parallax.
+
+    The capture uses ONE shared orthographic_height, but the resulting per-view masks do not
+    measure equal (raw ref_boxes 578/652/668 px, aligned 1163/1311/1339 px). The projection
+    must match the image it samples, so pose_prep derives the span per pose from that pose's
+    own rendered height. See the NOTE above CAPTURE_PROJECTION for the measurements.
+    """
+    # Span has to cover the model's own extent, not the scene's: the scene box also
+    # contains the exploded duplicate, so using it would frame both dogs and shrink
+    # the subject. Add a margin for the model rotating through any azimuth.
+    sx, sy, sz = model_size
+    span = max(sx, sy, sz) * FRAMING_MARGIN
+    ortho_height = span / ORTHO_UNITS_PER_UNIT
+
+    # Distance only has to clear the model; orthographic scale does not depend on it.
+    distance = max(scene_radius * 4.0, span * 2.0)
+    yaw = math.radians(LAYER_YAW[pose_name])
+    position = [
+        model_center[0] + distance * math.sin(yaw),
+        model_center[1],
+        model_center[2] + distance * math.cos(yaw),
+    ]
+
+    return {
+        "position": [float(v) for v in position],
+        "rotation": list(LAYER_ROTATION[pose_name]),
+        "angle_deg": LAYER_YAW[pose_name],
+        "orthographic_height": float(ortho_height),
+        "fov": 0.0,
+        "target_world": [float(v) for v in model_center],
+        "W_world": float(span),
+        "H_world": float(span),
+        "D_world": float(span),
+        "width": 1024,
+        "height": 1024,
+    }
+
+
+def _force_3d_viewport():
+    """Make sure the 3D Material view is what `save_viewport` captures.
+
+    Two viewport traps ruin captures:
+      1. Layout on "2D only" renders the flat UV atlas instead of the 3D mesh.
+      2. View mode on "Base color" (shortcut C, saved in some .spp files) renders an
+         unlit flat single-channel silhouette with zero 3D nose/muzzle/fur/AO shading.
+    Force "3D only", switch the viewport display combo to "Material", and ensure the
+    symmetric studio environment is active.
+    """
+    switched = False
+    try:
+        _ensure_symmetric_environment()
+        window = sp_ui.get_main_window()
+        for menu in window.findChildren(QtWidgets.QMenu):
+            for action in menu.actions():
+                if (action.text() or "") == "3D only":
+                    action.trigger()
+                    switched = True
+                    break
+            if switched:
+                break
+        for cb in window.findChildren(QtWidgets.QComboBox):
+            items = [cb.itemText(i) for i in range(cb.count())]
+            if "Material" in items and "Base color" in items:
+                idx = items.index("Material")
+                if cb.currentIndex() != idx:
+                    cb.setCurrentIndex(idx)
+                cb.activated.emit(idx)
+        for _ in range(8):
+            QtWidgets.QApplication.processEvents()
+        return True
+    except Exception:
+        traceback.print_exc()
+    return switched
+
+
+def _capture_viewport_exact(path, width=1024, height=1024):
+    """Capture the live viewport from the current camera.
+
+    The 4th argument of save_viewport is `use_current_camera`, not `active_set_only`.
+    Passing False selects Adobe's fixed auto-frame regression camera, which ignores
+    the camera entirely and returns the same frame no matter where the camera is -
+    that is what made every pose identical. True uses the live camera and renders
+    all visible texture sets together.
+
+    The renderer can lag by MORE than one frame after a layer edit, so one throwaway
+    capture is not always enough: two consecutive runs came back byte-identical after a
+    material change, which silently reports stale results. Pump the event loop and
+    discard three frames before keeping the fourth.
+    """
+    import _substance_painter.display as private_display
+    import PySide6.QtWidgets as _qtw
+
+    app = _qtw.QApplication.instance()
+    if app is not None:
+        for _ in range(3):
+            app.processEvents()
+
+    warm = Path(path).with_name("_warmup_throwaway.png")
+    for _ in range(3):
+        private_display.save_viewport(str(warm), width, height, True)
+        if app is not None:
+            app.processEvents()
+
+    target = Path(path)
+    if target.exists():
+        target.unlink()
+    private_display.save_viewport(str(target), width, height, True)
+    if warm.exists():
+        warm.unlink()
+    return target.exists() and target.stat().st_size > 0
+
+
+# ------------------------------------------------------------------- planar
+def _apply_exact_planar(fill, target_world, rotation_deg, w_world, h_world, d_world,
+                        backface_angle, backface_hardness, backface_enabled=True):
+    """Normalise the projection gizmo against the scene bounding box.
+
+    World-unit values are the classic failure: scale 263 stretched one pixel across
+    the whole model and offset 268.85 floated the frame clear above it.
+    """
+    scene = _scene_bounds()
+    cx, cy, cz = scene["center"]
+    radius = scene["radius"]
+
+    fill.set_projection_mode(sp_layerstack.ProjectionMode.Planar)
+    params = fill.get_projection_parameters()
+
+    p3d = params.projection_3d
+    p3d.offset = [
+        (float(target_world[0]) - cx) / radius,
+        (float(target_world[1]) - cy) / radius,
+        (float(target_world[2]) - cz) / radius,
+    ]
+    p3d.rotation = [float(v) for v in rotation_deg]
+    p3d.scale = [
+        float(w_world) / (2.0 * radius),
+        float(h_world) / (2.0 * radius),
+        float(d_world) / (2.0 * radius),
+    ]
+
+    uv = params.uv_transformation
+    uv.scale_mode = sp_layerstack.ScaleMode.Factors
+    uv.scale = [1.0, 1.0]
+    uv.rotation = 0.0
+    uv.offset = [0.0, 0.0]
+
+    params.uv_wrapping_mode = sp_layerstack.UVWrapMode.RepeatNone
+    params.shape_crop_mode = sp_layerstack.ShapeCropMode.CroppedToShape
+    params.filtering_mode = sp_layerstack.FilteringMode.BilinearHQ
+    params.depth_culling = sp_layerstack.ProjectionCullingParams(enabled=True, hardness=1.0)
+    params.backface_culling = sp_layerstack.ProjectionCullingParams(
+        enabled=bool(backface_enabled), hardness=float(backface_hardness))
+    params.backface_culling_angle = float(backface_angle)
+
+    fill.set_projection_parameters(params)
+
+
+def _delete_gemini_layers(stack):
+    """Remove every previously applied Gemini layer from this set.
+
+    Matches by prefix only. An earlier version also matched the exact name "Fill", to sweep
+    up a layer left behind by a run that inserted a fill and then failed before renaming it.
+    That was destructive: "Fill" is the DEFAULT NAME Substance Painter gives a new fill
+    layer, and plenty of artists leave it, so a first drop on a set would permanently delete
+    the user's own work. The half-finished-apply case it was guarding against is already
+    covered - insert_fill and the rename run back to back inside one ScopedModification, so
+    a failure rolls the whole thing back rather than leaving a stray layer.
+    """
+    for node in list(sp_layerstack.get_root_layer_nodes(stack)):
+        name = node.get_name()
+        if name.startswith("Gemini "):
+            try:
+                sp_layerstack.delete_node(node)
+            except Exception:
+                traceback.print_exc()
+
+
+def _is_fluff(name):
+    lowered = name.lower()
+    return "fluff" in lowered or "fur" in lowered or "cube" in lowered
+
+
+def _is_eyes(name):
+    return "eye" in name.lower()
+
+
+def _insert_colour_fill(stack, name, level, matte=False):
+    """Insert a Fill layer with a uniform sRGB grey/white source.
+
+    Verified live: set_source(channel, Color(r,g,b)) yields SourceUniformColor, so
+    no solid PNG resource is needed.
+
+    `matte=True` also flattens Roughness to 1.0 and Metallic to 0.0, but only for channels the
+    stack actually has. That removes the old specular highlights from a capture, so the
+    capture shows flat albedo and cannot bake the previous lighting into the returned design
+    as permanent bright patches. Applied to the whole stack rather than one channel: a clay
+    turnaround is
+    useless if the highlight survives on a channel that was not overridden.
+    """
+    fill = sp_layerstack.insert_fill(
+        sp_layerstack.InsertPosition.from_textureset_stack(stack))
+    # From here to the end the layer exists but is still called "Fill" - Painter's default.
+    # If any configuration step throws, delete it before propagating: a stray "Fill" layer is
+    # exactly what an earlier version tried to clean up by name, which risked deleting the
+    # user's own layer. Deleting the node we just made is precise and cannot hit theirs.
+    try:
+        fill.set_name(name)
+        base = sp_colormanagement.Color(float(level), float(level), float(level))
+        channels = {sp_textureset.ChannelType.BaseColor}
+        if matte:
+            try:
+                existing = set(stack.all_channels())
+            except Exception:
+                traceback.print_exc()
+                existing = set()
+            matte_pairs = []
+            for attr, val in (("Roughness", 1.0), ("SpecularRoughness", 1.0),
+                              ("Metallic", 0.0), ("BaseMetalness", 0.0)):
+                ch = getattr(sp_textureset.ChannelType, attr, None)
+                if ch is not None and ch in existing:
+                    channels.add(ch)
+                    matte_pairs.append((ch, val))
+        else:
+            matte_pairs = []
+        fill.active_channels = channels
+        fill.set_source(sp_textureset.ChannelType.BaseColor, base)
+        for channel, value in matte_pairs:
+            fill.set_source(
+                channel, sp_colormanagement.Color(value, value, value))
+    except Exception:
+        try:
+            sp_layerstack.delete_node(fill)
+        except Exception:
+            traceback.print_exc()
+        raise
+    return fill
+
+
+def _projection_sets(set_names):
+    return [n for n in set_names if not _is_eyes(n)]
+
+
+def _bake_visibility_masks(aligned_dir):
+    """Bake a per-view visibility mask so each layer only paints what its camera saw.
+
+    Planar projection paints every surface inside its cone, including faces pointing
+    away from the camera - that is what smears the face and leaves streaks where views
+    meet. visibility_worker.py rasterises the mesh with a z-buffer and marks the texels
+    that are front-facing and unoccluded from that camera.
+
+    All FOUR projected poses are solved, including the mirrored right view: its mask is
+    not the left mask flipped, because the UV shells of the two flanks are independent.
+
+    Returns {pose: mask_png_path}. Empty if the worker cannot run; the caller then
+    projects without masks rather than failing.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        return {}
+
+    session = json.loads((Path(aligned_dir) / "session.json").read_text(encoding="utf-8"))
+    mesh = WORK_DIR / "vis_mesh.obj"
+    try:
+        sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
+    except Exception:
+        traceback.print_exc()
+        return {}
+
+    out_dir = Path(aligned_dir) / "vis"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    center = session["model_center"]
+    # Only the group the projection is aimed at may enter the z-buffer. The scene also
+    # contains the fur cards and an exploded duplicate; rasterising those made the fur
+    # occlude the body, so the mask marked real body texels invisible and the export
+    # lost 17% of its artwork for 0.2% gained. Older sessions predate this field, so
+    # fall back to the bounds cache rather than silently masking nothing.
+    group = session.get("baked_group")
+    if not group:
+        group = _find_clean_model_bounds().get("group")
+
+    views = []
+    for pose in LAYER_ORDER:
+        spec = session["poses"].get(pose)
+        if spec is None:
+            # view270 is never captured; derive its camera from the left pose, which
+            # differs only in yaw.
+            left = session["poses"]["view090"]
+            yaw = math.radians(LAYER_YAW[pose])
+            distance = math.sqrt(sum((left["position"][i] - center[i]) ** 2
+                                     for i in range(3)))
+            spec = {
+                "position": [center[0] + distance * math.sin(yaw),
+                             center[1],
+                             center[2] + distance * math.cos(yaw)],
+                "rotation": list(LAYER_ROTATION[pose]),
+                "W_world": left["W_world"],
+                "H_world": left["H_world"],
+            }
+        views.append({"pose": pose, "camera": {
+            "position": spec["position"],
+            "rotation": spec["rotation"],
+            # The span the capture used, so the worker builds the same orthographic
+            # ray set. Passing a fov here would test occlusion along the wrong line.
+            "span_world": spec.get("W_world"),
+            "fov": 0.0,
+            "width": CAPTURE_SIZE,
+            "height": CAPTURE_SIZE,
+        }})
+
+    job = {
+        "mesh": str(mesh),
+        "groups": [group] if group else None,
+        "scene_center": center,
+        "resolution": 1024,
+        "screen": 512,
+        "depth_tolerance": 0.06,
+        "out_dir": str(out_dir),
+        "views": views,
+    }
+    job_path = out_dir / "vis_job.json"
+    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+    script = _worker("visibility_worker.py")
+    done = subprocess.run([python_exe, str(script), str(job_path)],
+                          capture_output=True, text=True, env=_worker_env())
+    # Surface the worker's own failure rather than silently projecting without masks:
+    # a silent empty result once hid a bad interpreter path for a whole run.
+    (out_dir / "vis_error.txt").write_text(
+        "exit=%s\n\nSTDOUT:\n%s\n\nSTDERR:\n%s"
+        % (done.returncode, done.stdout[-4000:], done.stderr[-4000:]),
+        encoding="utf-8")
+    if done.returncode != 0:
+        return {}
+
+    report = json.loads((out_dir / "visibility.json").read_text(encoding="utf-8"))
+    return {pose: info["path"] for pose, info in report.items()
+            if info.get("coverage", 0) > 0.01}
+
+
+def _apply_visibility_mask(fill, mask_resource_id):
+    """Confine a fill layer to the texels its camera could see.
+
+    The mask is already in UV space, so it uses UV projection - projecting it through
+    the camera again would offset it.
+    """
+    fill.add_mask(sp_layerstack.MaskBackground.Black)
+    fill.enable_mask(True)
+    pos = sp_layerstack.InsertPosition.inside_node(fill, sp_layerstack.NodeStack.Mask)
+    mfill = sp_layerstack.insert_fill(pos)
+    mfill.set_name("Visibility")
+    mfill.set_source(None, mask_resource_id)
+    mfill.set_projection_mode(sp_layerstack.ProjectionMode.UV)
+
+
+def _mesh_groups_by_set():
+    """Map each texture set to the OBJ group(s) that make up its geometry.
+
+    A texture set names its meshes, and the exported OBJ names its groups after the same
+    meshes. Body owns the main body and its low-poly duplicate; Fluff owns the two fur
+    card meshes. Baking everything from one group projected fur geometry against the
+    body's UVs, which is why jagged shards appeared along the flanks.
+    """
+    mapping = {}
+    for texset in sp_textureset.all_texture_sets():
+        # all_mesh_names(), not all_meshes(): the latter does not exist and silently
+        # returned an empty map, so every bake fell back to "all groups" and coverage
+        # collapsed from 67% to 7%.
+        try:
+            meshes = list(texset.all_mesh_names())
+        except Exception:
+            traceback.print_exc()
+            meshes = []
+        if meshes:
+            mapping[texset.name()] = meshes
+    return mapping
+
+
+def _bake_multiview_atlas(aligned_dir, sets, resolution=2048):
+    """Bake one atlas per texture set from all captured views.
+
+    This replaces the stacked-planar approach, which smears: a planar fill stretches the
+    artwork radially across every surface inside its cone, including surfaces nearly
+    edge-on to the camera, and two layers claiming the same texel fight at hard culling
+    boundaries. That is the source of both the face smear and the seam banding.
+
+    multiview_worker.py instead decides per texel which camera saw that surface most
+    directly, samples that camera's artwork there, and writes a single atlas. Measured on
+    this project: 67% atlas coverage against 45% for stacked planar, with the dark smear
+    outside the face cut from 17.1% to 7.7%.
+
+    Returns {set_name: atlas_png_path}.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        return {}
+
+    session = json.loads((Path(aligned_dir) / "session.json").read_text(encoding="utf-8"))
+    center = session["model_center"]
+    body_group = session.get("baked_group") or _find_clean_model_bounds().get("group")
+
+    mesh = WORK_DIR / "mv_mesh.obj"
+    try:
+        sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
+    except Exception:
+        traceback.print_exc()
+        return {}
+
+    # Build the four view entries. Right is never captured - derive its camera from the
+    # left pose, which differs only in yaw.
+    views = []
+    for pose in LAYER_ORDER:
+        art = Path(aligned_dir) / ("aligned_%s.png" % pose)
+        if not art.exists():
+            continue
+        spec = session["poses"].get(pose)
+        if spec is None:
+            left = session["poses"]["view090"]
+            yaw = math.radians(LAYER_YAW[pose])
+            dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
+                                 for i in range(3)))
+            spec = {
+                "position": [center[0] + dist * math.sin(yaw), center[1],
+                             center[2] + dist * math.cos(yaw)],
+                "rotation": LAYER_ROTATION[pose],
+                "W_world": left["W_world"],
+            }
+        views.append({"pose": pose, "artwork": str(art),
+                      "span_world": spec["W_world"],
+                      "camera": {"position": spec["position"],
+                                 "rotation": spec["rotation"]}})
+
+    if not views:
+        return {}
+
+    script = _worker("multiview_worker.py")
+    results = {}
+    for set_name in sets:
+        # Targets and occluders are decided per set. Selecting by material (not group) is
+        # what keeps the `usemtl Eyes` block out of the body atlas, and Body is never
+        # occluded by the fur cards.
+        (target_groups, target_materials, exclude,
+         occluders, occluder_materials, min_facing) = _bake_spec(set_name, _base_group())
+        is_body = set_name.lower() == "body"
+        out_dir = Path(aligned_dir) / "multiview" / set_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        job = {
+            "mesh": str(mesh),
+            "target_groups": target_groups,
+            "target_materials": target_materials,
+            "exclude_groups": exclude,
+            "occluder_groups": occluders,
+            "occluder_materials": occluder_materials,
+            "min_facing": min_facing,
+            "scene_center": center if is_body else None,
+            "assert_zero_offset": True,
+            "resolution": int(resolution),
+            "screen": 1024,
+            "angle_power": 8.0,
+            "dilate": 4,
+            "depth_tolerance": 0.04,
+            "out_dir": str(out_dir),
+            "views": views,
+        }
+        job_path = out_dir / "job.json"
+        job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+        done = subprocess.run([python_exe, str(script), str(job_path)],
+                              capture_output=True, text=True, env=_worker_env())
+        (out_dir / "error.txt").write_text(
+            "exit=%s\n\nSTDOUT:\n%s\n\nSTDERR:\n%s"
+            % (done.returncode, done.stdout[-4000:], done.stderr[-4000:]),
+            encoding="utf-8")
+        atlas = out_dir / "baked_atlas.png"
+        if done.returncode == 0 and atlas.exists():
+            results[set_name] = str(atlas)
+    return results
+
+
+# Environment used while capturing and reviewing a turnaround.
+#
+# "Panorama" (Painter's default here) is a directional HDRI: it lights one flank and shadows
+# the other. Measured on this project with every layer hidden and a flat grey BaseColor, the
+# left and right flanks differed by 92.9 luminance - so no texture could ever look even from
+# all four sides.
+#
+# Measured across seventeen candidates. Ranked by symmetry first, then by level, because a
+# turnaround needs even flanks AND enough light to read the design:
+#   Soft 1Front 2Backs         gap 2.0   mean 201.1   <- chosen
+#   Soft 4TubeBank 2BlackFlags gap 2.6   mean 153.9
+#   Soft 1LowContrastFront 2B  gap 3.2   mean 185.5
+#   Studio 02                  gap 10.9  mean 180.0
+#   Soft 2RingLowContrast      gap 0.1   mean 161.1   (even but dim)
+#   Studio White Umbrella      gap 81.5
+#   Panorama (default)         gap 92.9
+#
+# "Soft 1Front 2Backs" gives a gap of 2.0 at a mean of 201.1, which matches the source panels
+# (181-210) far better than the dimmer symmetric options.
+SYMMETRIC_ENVIRONMENT = "Soft 1Front 2Backs"
+
+
+def _find_environment(name):
+    """Locate an environment resource by its display name.
+
+    gui_name is a METHOD on Resource, not a property. Comparing the bound method to a string
+    silently never matches, which made every lookup fail until that was found.
+
+    Searches each word and keeps whatever matches exactly: the first word of a name is often a
+    weak term ("Soft" returns 43 results), so trying every token finds the right one.
+    """
+    for token in name.split():
+        try:
+            candidates = sp_resource.search(token)
+        except Exception:
+            continue
+        for candidate in candidates:
+            try:
+                label = candidate.gui_name
+                if callable(label):
+                    label = label()
+                if str(label) != name:
+                    continue
+                if not any("ENVIRONMENT" in str(u).upper() for u in candidate.usages()):
+                    continue
+                return candidate
+            except Exception:
+                continue
+    return None
+
+
+def _ensure_symmetric_environment():
+    """Switch the viewer to an evenly-lit environment, once per session.
+
+    Returns a status string. Never raises: a failure here must not break an apply, it just
+    leaves the project's own lighting alone.
+    """
+    try:
+        current = sp_display.get_environment_resource()
+        try:
+            if SYMMETRIC_ENVIRONMENT in str(current):
+                return "already"
+        except Exception:
+            pass
+
+        target = _find_environment(SYMMETRIC_ENVIRONMENT)
+        if target is None:
+            return "not found"
+        # set_environment_resource wants a ResourceID, not a Resource.
+        sp_display.set_environment_resource(target.identifier())
+        return "set"
+    except Exception:
+        traceback.print_exc()
+        return "failed"
+
+
+WORKER_DIR = Path(__file__).parent / "gemini_workers"
+
+
+def _worker(name):
+    """Resolve a helper script inside gemini_workers/.
+
+    The helpers live in a SUBFOLDER with no __init__.py on purpose. Painter's plugin scanner
+    (substance_painter_plugins._list_available_plugins) walks the plugins folder with
+    `pkgutil.iter_modules` and imports every top-level module it finds; `iter_modules` only
+    yields packages, so a plain directory is invisible to it. Before this, seven helper
+    scripts importing numpy were imported at startup into an interpreter that has no numpy.
+
+    Falls back to the old flat location so a half-migrated install still works.
+    """
+    path = WORKER_DIR / name
+    if path.exists():
+        return path
+    return Path(__file__).with_name(name)
+
+
+MAP_CACHE = WORK_DIR / "cache"
+
+
+MAP_VERSION = "v6"
+
+
+def _set_map_path(set_name):
+    """Cache path for a set's sampling map, keyed by project AND capture.
+
+    A bare `<set>map.npz` has no project or version component, so a map from a different mesh
+    (or from before a geometry fix) is loaded silently. That exact failure already happened
+    once: coverage collapsed from 66% to 7% and the only symptom was a worse-looking bake.
+    Keying on the project UUID and a version makes a stale map a clean miss.
+
+    The capture fingerprint matters just as much as the UUID. A sampling map is derived from
+    the mesh AND the camera poses, so re-capturing the three poses - or changing the model -
+    invalidates it. Keying only on (uuid, set, version) meant `map_path.exists()` stayed true
+    and a new capture was ignored forever, silently projecting through the old cameras.
+    The fingerprint is the model centre plus every pose's span, which is exactly what the
+    map's projection depends on.
+    """
+    try:
+        uuid = str(sp_project.get_uuid())
+    except Exception:
+        uuid = "noproject"
+
+    fingerprint = "nocapture"
+    try:
+        session_file = SESSION_DIR / "session.json"
+        if session_file.exists():
+            session = json.loads(session_file.read_text(encoding="utf-8"))
+            parts = []
+            parts.append(repr([round(float(v), 3) for v in session["model_center"]]))
+            for pose in sorted(session.get("poses", {})):
+                parts.append("%s:%.3f" % (pose, float(session["poses"][pose]["W_world"])))
+            fingerprint = hashlib.sha256(
+                "|".join(parts).encode("utf-8")).hexdigest()[:12]
+    except Exception:
+        traceback.print_exc()
+
+    return MAP_CACHE / ("%s_%s_%s_%s.npz"
+                        % (uuid, set_name.lower(), MAP_VERSION, fingerprint))
+
+
+# Groups that must never be treated as the assembled character. `body_low` is an exploded
+# duplicate sitting ~190 units below the real model; the fur cards are separate geometry that
+# belongs to the Fluff set, not the body.
+EXPLODED_GROUPS = ("body_low",)
+
+# Cube.001 and Cube.002 are the SAME geometry: both report 13,512 faces and identical
+# extents [51.6, 92.0, 119.2], 208 units apart in Y. Cube.001 sits at Y=280 (on the model,
+# whose centre is Y=268.8); Cube.002 at Y=72 is the exploded copy. Baking both paints one
+# atlas twice from two unrelated places in space, so only Cube.001 is ever used.
+FUR_GROUPS = ("Cube.001",)
+FUR_DUPLICATES = ("Cube.002",)
+
+# Occlusion no longer hardcodes group names. The body bake is occluded by the assembled
+# model's own group (which contains the body AND its eyes), and never by the fur cards:
+# measured, including them costs 1.0% of body samples (203,142 -> 201,078), which is small
+# but unnecessary, and body skin painted under a fur card is invisible because the fur
+# renders on top in Painter anyway. See _bake_spec().
+
+
+def _base_group():
+    """The assembled model's mesh group, detected rather than assumed.
+
+    Falls back to "Body" so a detection failure degrades to the old behaviour instead of
+    taking the whole bake down.
+    """
+    try:
+        return _find_clean_model_bounds().get("group") or "Body"
+    except Exception:
+        traceback.print_exc()
+        return "Body"
+
+
+def _bake_spec(set_name, base_group="Body"):
+    """Which faces a set bakes from, and which faces may hide them.
+
+    Returns (target_groups, target_materials, exclude_groups, occluder_groups,
+    occluder_materials).
+
+    `base_group` is the assembled model's group, detected by _find_clean_model_bounds() rather
+    than assumed. It used to be the literal string "Body", which meant any project whose mesh
+    group is called something else - "Character", "Armor", "Head" - selected zero faces and
+    died with "no target faces".
+
+    The target is still selected by MATERIAL as well as group. The export contains two
+    `g Body_Body` blocks, the second under `usemtl Eyes` (1,792 faces); matching on the group
+    alone baked the eyeballs into the body atlas as four large grey discs.
+    """
+    exclude = list(EXPLODED_GROUPS) + list(FUR_DUPLICATES)
+    # How face-on a triangle must be before a camera may sample it directly.
+    #
+    # Solid meshes: 0.20 (~78 degrees). A triangle at 79-89.9 degrees is edge-on to that
+    # camera, so it covers a sliver of the artwork that then stretches across many UV texels -
+    # the smeared stripes along limb silhouettes. Rejecting it leaves a 2-texel seam for
+    # _grow_pyramid to close from clean neighbouring colour, which reads far better.
+    #
+    # Thin card sets: 0.03. A fur card IS edge-on by design, so a high floor would drop most of
+    # it and lose far more than the smear costs.
+    is_card = set_name.lower() == "fluff"
+    min_facing = 0.03 if is_card else 0.20
+    if is_card:
+        return (list(FUR_GROUPS), None, exclude,
+                [base_group, "Cube.001"], None, min_facing)
+    if set_name.lower() == "eyes":
+        return ([base_group], ["Eyes"], exclude, [base_group], None, min_facing)
+    # Everything else: the set's own material, inside the assembled model, never hidden by fur.
+    # The occluder takes the whole group with no material filter, which on this model is the
+    # body plus its eyes (30,514 faces) and excludes the fur cards because they are a
+    # different group entirely.
+    return ([base_group], [set_name], exclude, [base_group], None, min_facing)
+
+
+def _build_set_map(set_name, map_path, python_exe):
+    """Build one set's sampling map on demand.
+
+    Writes a job from the current session and calls build_map.py with MAP_OUT pointed at the
+    project-keyed filename, so the caller finds the map exactly where it expects it.
+    """
+    try:
+        session_file = SESSION_DIR / "session.json"
+        if not session_file.exists():
+            return False
+        session = json.loads(session_file.read_text(encoding="utf-8"))
+        center = session["model_center"]
+
+        mesh = WORK_DIR / "mv_mesh.obj"
+        sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
+
+        views = []
+        for pose in LAYER_ORDER:
+            spec = session["poses"].get(pose)
+            if spec is None:
+                left = session["poses"]["view090"]
+                yaw = math.radians(LAYER_YAW[pose])
+                dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
+                                     for i in range(3)))
+                spec = {
+                    "position": [center[0] + dist * math.sin(yaw), center[1],
+                                 center[2] + dist * math.cos(yaw)],
+                    "rotation": LAYER_ROTATION[pose],
+                    "W_world": left["W_world"],
+                }
+            views.append({"pose": pose, "span_world": spec["W_world"],
+                          "camera": {"position": spec["position"],
+                                     "rotation": spec["rotation"]}})
+
+        (target_groups, target_materials, exclude,
+         occluders, occluder_materials, min_facing) = _bake_spec(set_name, _base_group())
+        is_body = set_name.lower() == "body"
+        job = {
+            "mesh": str(mesh),
+            "target_groups": target_groups,
+            "target_materials": target_materials,
+            "exclude_groups": exclude,
+            "occluder_groups": occluders,
+            "occluder_materials": occluder_materials,
+            "min_facing": min_facing,
+            "scene_center": center if is_body else None,
+            "assert_zero_offset": True,
+            "resolution": 2048,
+            "screen": 1024,
+            "angle_power": 8.0,
+            "views": views,
+        }
+        # build_map.py reads JDIR for the job and MAP_OUT for the destination, so the job is
+        # written next to the map and pointed at explicitly.
+        job_path = map_path.with_suffix(".job.json")
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+        env = _worker_env()
+        env["MAP_MODE"] = "texel"
+        env["MAP_OUT"] = map_path.name
+        env["MAP_JOB"] = str(job_path)
+        script = _worker("build_map.py")
+        done = subprocess.run([python_exe, str(script), str(job_path)],
+                              capture_output=True, text=True, env=env)
+        (MAP_CACHE / ("build_%s.log" % set_name.lower())).write_text(
+            "exit=%s\n\nSTDOUT:\n%s\n\nSTDERR:\n%s"
+            % (done.returncode, done.stdout[-3000:], done.stderr[-3000:]),
+            encoding="utf-8")
+        return done.returncode == 0 and map_path.exists()
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def _fast_apply_maps(sets):
+    """Generate one atlas per set from precomputed sampling maps - the fast path.
+
+    The expensive part of a bake is deciding where each atlas texel reads from: 59k
+    triangles against four cameras. That depends only on the mesh and the camera poses,
+    never on the picture, so it is built once by build_map.py and cached. Applying a new
+    texture then becomes a gather instead of a rasterise.
+
+    All sets are produced by ONE subprocess. Loading and preparing the four 3072-square
+    views costs ~1.2 s and is identical work for every set, so doing it once instead of
+    once per set is a direct saving.
+
+    Measured: 93.75 s end to end for the old rasterise-every-time path, 11.9 s for this one.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        return {}
+
+    views = [str(SESSION_DIR / ("aligned_%s.png" % p)) for p in LAYER_ORDER]
+    if not all(Path(v).exists() for v in views):
+        return {}
+
+    out_dir = SESSION_DIR / "fast"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pairs = []
+    for set_name in sets:
+        map_path = _set_map_path(set_name)
+        if not map_path.exists():
+            # Build it on demand. The map key now carries the project UUID and a version, so
+            # a first run on a project - or the first run after a geometry fix - legitimately
+            # has no map yet. Requiring a manual build_set_map.py call is how a stale or
+            # missing map turns into a silently worse bake.
+            built = _build_set_map(set_name, map_path, python_exe)
+            if not built:
+                continue
+        pairs.append([str(map_path), str(out_dir / ("atlas_%s.png" % set_name))])
+    if not pairs:
+        return {}
+
+    script = _worker("fast_apply.py")
+    job_path = out_dir / "batch.json"
+    job_path.write_text(json.dumps({"pairs": pairs, "views": views}, indent=2),
+                        encoding="utf-8")
+
+    done = subprocess.run([python_exe, str(script), "--batch", str(job_path)],
+                          capture_output=True, text=True, env=_worker_env())
+    (out_dir / "batch_error.txt").write_text(
+        "exit=%s\n\nSTDOUT:\n%s\n\nSTDERR:\n%s"
+        % (done.returncode, done.stdout[-3000:], done.stderr[-3000:]),
+        encoding="utf-8")
+    if done.returncode != 0:
+        return {}
+
+    results = {}
+    for map_path, atlas in pairs:
+        if Path(atlas).exists():
+            set_name = Path(atlas).stem.replace("atlas_", "")
+            results[set_name] = atlas
+    return results
+
+
+def _apply_atlases(atlases, tag="fast"):
+    """Put a generated atlas on each texture set as one UV-projected fill.
+
+    NEVER calls set_active_stack. Switching the active stack forces Painter to rebuild and
+    upload that set's textures, and it is by far the most expensive thing in this function:
+
+        set_active_stack(Fluff)   1.6 - 1.9 s
+        set_active_stack(Body)    9.6 - 10.5 s
+        same set again            0.0 s
+
+    That was the entire 12 s "apply" cost that had been blamed on memory. Measured with the
+    switch removed: import 0.007 s, insert 0.035 s, configure 0.372 s - 0.41 s per set.
+
+    Layers can be created on a non-active set: InsertPosition.from_textureset_stack works
+    with any TextureSet, and the resulting node accepts set_source, projection and channel
+    edits without the set ever becoming active. The active stack is left exactly as the user
+    had it.
+
+    Reuses an existing "Gemini <set> Baked" layer when present (0.11 s vs 0.49 s to rebuild),
+    which also keeps whatever stack position the user gave it.
+    """
+    applied = []
+    # Lighting first: a directional environment makes one flank dark no matter how good the
+    # atlas is, so the turnaround cannot be judged until this is even. Cheap and idempotent.
+    lighting = _ensure_symmetric_environment()
+    for set_name, atlas_path in atlases.items():
+        texset = sp_textureset.TextureSet.from_name(set_name)
+        stack = texset.get_stack()
+
+        ident = sp_resource.import_project_resource(
+            atlas_path, sp_resource.Usage.TEXTURE,
+            name="gemini_%s_baked" % set_name).identifier
+        if callable(ident):
+            ident = ident()
+
+        existing = None
+        for node in sp_layerstack.get_root_layer_nodes(stack):
+            if node.get_name() != "Gemini %s Baked" % set_name:
+                continue
+            if existing is None:
+                existing = node
+                continue
+            # More than one baked layer means an earlier run left a duplicate. Keep the
+            # first and drop the rest so they cannot stack up over repeated applies.
+            try:
+                sp_layerstack.delete_node(node)
+            except Exception:
+                traceback.print_exc()
+
+        if existing is not None:
+            try:
+                with sp_layerstack.ScopedModification("Gemini %s %s" % (tag, set_name)):
+                    existing.set_source(sp_textureset.ChannelType.BaseColor, ident)
+                applied.append("%s/updated" % set_name)
+                continue
+            except Exception:
+                # Reusing is only an optimization; fall through to a clean rebuild.
+                traceback.print_exc()
+
+        _delete_gemini_layers(stack)
+        with sp_layerstack.ScopedModification("Gemini %s %s" % (tag, set_name)):
+            fill = sp_layerstack.insert_fill(
+                sp_layerstack.InsertPosition.from_textureset_stack(stack))
+            fill.set_name("Gemini %s Baked" % set_name)
+            fill.active_channels = {sp_textureset.ChannelType.BaseColor}
+            fill.set_source(sp_textureset.ChannelType.BaseColor, ident)
+            fill.set_projection_mode(sp_layerstack.ProjectionMode.UV)
+            params = fill.get_projection_parameters()
+            params.uv_wrapping_mode = sp_layerstack.UVWrapMode.RepeatNone
+            params.filtering_mode = sp_layerstack.FilteringMode.BilinearHQ
+            fill.set_projection_parameters(params)
+        applied.append("%s/baked" % set_name)
+    if applied:
+        applied.append("lighting:%s" % lighting)
+    return applied
+
+
+def _run_align(param_path):
+    """Run align_views.py, skipping it when the same sheet was already aligned.
+
+    Align is ~3 s of the ~7 s total and depends only on the sheet plus the reference
+    silhouettes, so re-dropping identical artwork is pure waste. align_cache.py keys on the
+    sheet's SHA-256 plus the reference mtimes and verifies the cached PNGs' own hashes, so a
+    stale or partial cache misses cleanly instead of serving wrong pixels.
+
+    Falls back to a direct call if the cache script is unavailable, so this can only ever save
+    time, never break the pipeline.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        return False
+
+    cache_script = _worker("align_cache.py")
+    if cache_script.exists():
+        done = subprocess.run([python_exe, str(cache_script), str(param_path)],
+                              capture_output=True, text=True, env=_worker_env())
+        if done.returncode == 0:
+            try:
+                report = json.loads(done.stdout)
+                self_status = report.get("status")
+                if self_status in ("hit", "miss"):
+                    return True
+            except Exception:
+                pass
+
+    script = _worker("align_views.py")
+    done = subprocess.run([python_exe, str(script), str(param_path)],
+                          capture_output=True, text=True, env=_worker_env())
+    if done.returncode != 0:
+        # Surface the reason. Returning a bare False here made an align failure look like an
+        # unexplained "align_views fehlgeschlagen." with the actual traceback discarded.
+        detail = (done.stderr or done.stdout or "").strip()
+        print("align_views failed (exit %s):\n%s"
+              % (done.returncode, detail[-3000:]))
+    return done.returncode == 0
+
+
+def _apply_multiview(sets, aligned_dir, resolution=2048):
+    """Replace a texture set's BaseColor with a single baked multi-view atlas.
+
+    Prefers the cached-map fast path; falls back to a full bake when a set has no map
+    yet, so a freshly loaded project still works on the first run.
+    """
+    atlases = _fast_apply_maps(sets)
+    missing = [s for s in sets if s not in atlases]
+    if missing:
+        atlases.update(_bake_multiview_atlas(aligned_dir, missing, resolution))
+    if not atlases:
+        return []
+    return _apply_atlases(atlases)
+
+
+def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=False):
+    """Create one planar layer per view on each selected texture set.
+
+    Fallback path only - `_apply_multiview` is the quality path and runs first. Kept
+    because it needs no system Python, so it still works if numpy/PIL is unavailable.
+
+    Visibility masks default OFF: measured on the exported atlas they cut dark smear from
+    17.1% to 7.7% but hid 16.7% of artwork for 0.2% gained and dropped face saturation
+    18.0 -> 14.4. Opt in only when investigating planar smearing.
+    """
+    session_file = Path(aligned_dir) / "session.json"
+    session = json.loads(session_file.read_text(encoding="utf-8"))
+
+    resources = {}
+    for pose in LAYER_ORDER:
+        path = Path(aligned_dir) / ("aligned_%s.png" % pose)
+        if not path.exists():
+            raise RuntimeError("missing aligned view: %s" % path)
+        ident = sp_resource.import_project_resource(
+            str(path), sp_resource.Usage.TEXTURE, name="gemini_%s" % pose).identifier
+        if callable(ident):
+            ident = ident()
+        resources[pose] = ident
+
+    mask_ids = {}
+    if use_visibility:
+        try:
+            for pose, mask_path in _bake_visibility_masks(aligned_dir).items():
+                mid = sp_resource.import_project_resource(
+                    mask_path, sp_resource.Usage.TEXTURE,
+                    name="gemini_vis_%s" % pose).identifier
+                if callable(mid):
+                    mid = mid()
+                mask_ids[pose] = mid
+        except Exception:
+            traceback.print_exc()
+
+    applied = []
+    for set_name in set_names:
+        texset = sp_textureset.TextureSet.from_name(set_name)
+        # No set_active_stack: switching forces a texture rebuild (Body ~10 s, Fluff ~1.9 s).
+        # The stack object works directly, and the user's active set stays untouched.
+        stack = texset.get_stack()
+        _delete_gemini_layers(stack)
+
+        kind = "fluff" if _is_fluff(set_name) else "body"
+
+        # One engine recompute and one Ctrl+Z per set.
+        with sp_layerstack.ScopedModification("Gemini Projection %s" % set_name):
+            # A flat white base under the projections, then the four planar layers
+            # above it. Even with wide culling there are places no camera sees -
+            # armpits, inner thighs, between the toes, the mouth slit - and without
+            # this they keep the original brown paint.
+            if use_white_base:
+                _insert_colour_fill(stack, "Gemini %s White Base" % set_name, 1.0)
+
+            for pose in LAYER_ORDER:
+                angles = LAYER_ANGLES[pose]
+                # The session only holds the three captured poses. Right (270) is a
+                # mirror of the left image, so it reuses the left pose's geometry -
+                # only the projection rotation differs.
+                spec = session["poses"].get(pose)
+                if spec is None and pose == "view270":
+                    spec = session["poses"].get("view090")
+                if spec is None:
+                    raise RuntimeError("session is missing pose %r" % pose)
+                fill = sp_layerstack.insert_fill(
+                    sp_layerstack.InsertPosition.from_textureset_stack(stack))
+                fill.set_name("Gemini %s %s" % (set_name, pose.capitalize()))
+                fill.active_channels = {sp_textureset.ChannelType.BaseColor}
+                fill.set_source(sp_textureset.ChannelType.BaseColor, resources[pose])
+                _apply_exact_planar(
+                    fill,
+                    spec["target_world"],
+                    LAYER_ROTATION[pose],
+                    spec["W_world"], spec["H_world"], spec["D_world"],
+                    angles[kind], angles["hardness"],
+                    angles.get("enabled", True))
+                if pose in mask_ids:
+                    try:
+                        _apply_visibility_mask(fill, mask_ids[pose])
+                    except Exception:
+                        traceback.print_exc()
+                applied.append("%s/%s" % (set_name, pose))
+    return applied
+
+
+# ------------------------------------------------------------------ gemini api
+def _call_gemini(api_key, model, prompt, image_bytes):
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           "%s:generateContent?key=%s" % (model, api_key))
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/png",
+                                 "data": base64.b64encode(image_bytes).decode("ascii")}},
+            ]
+        }]
+    }
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=300) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    return body["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+
+
+# ------------------------------------------------------------------------- UI
+class DropZone(QtWidgets.QLabel):
+    dropped = QtCore.Signal(list)
+
+    def __init__(self):
+        super().__init__("Drop the returned image here\n(contact sheet, 3 files or 1 view)\n"
+                         "or right-click Copy in the browser and paste")
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.setMinimumHeight(110)
+        self.setStyleSheet(
+            "QLabel { border: 2px dashed #666; border-radius: 6px; padding: 8px; }")
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        # hasImage() covers dragging straight out of a browser ("Copy image" then drag), where
+        # the payload is a QImage and there is no file on disk at all.
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        paths = [u.toLocalFile() for u in mime.urls()
+                 if u.toLocalFile().lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+        if not paths and mime.hasImage():
+            saved = _save_clipboard_image(mime.imageData())
+            if saved:
+                paths = [saved]
+        if paths:
+            self.dropped.emit(paths)
+
+
+def _save_clipboard_image(image):
+    """Persist a QImage/QPixmap from the clipboard or a drop to a temp PNG.
+
+    The whole pipeline is path-based - align, bake and Painter's importer all take a filename
+    - so an in-memory image has to land somewhere before it can be used. Name it by content
+    hash so re-pasting the same image reuses one file and the align cache still hits.
+    """
+    try:
+        if isinstance(image, QtGui.QPixmap):
+            image = image.toImage()
+        if image is None or image.isNull():
+            return None
+        CLIP_DIR.mkdir(parents=True, exist_ok=True)
+        buf = QtCore.QBuffer()
+        buf.open(QtCore.QIODevice.WriteOnly)
+        image.save(buf, "PNG")
+        payload = bytes(buf.data())
+        digest = hashlib.sha256(payload).hexdigest()[:16]
+        path = CLIP_DIR / ("clip_%s.png" % digest)
+        if not path.exists():
+            path.write_bytes(payload)
+        return str(path)
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
+class GeminiProjectorPanel(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self._config = _load_config()
+        self._session = {}
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.capture_button = QtWidgets.QPushButton("Capture 3 poses \u2192 Desktop")
+        self.capture_button.clicked.connect(self._on_capture)
+        layout.addWidget(self.capture_button)
+
+        self.drop_zone = DropZone()
+        self.drop_zone.dropped.connect(self._on_drop)
+        layout.addWidget(self.drop_zone)
+
+        self.paste_button = QtWidgets.QPushButton("Paste from clipboard")
+        self.paste_button.setToolTip(
+            "Right-click Copy on the result in the browser, then paste it here.\n"
+            "No need to save it to the Desktop first.")
+        self.paste_button.clicked.connect(self._on_paste)
+        layout.addWidget(self.paste_button)
+
+        self.white_base_check = QtWidgets.QCheckBox(
+            "Start on a white base layer")
+        self.white_base_check.setChecked(True)
+        self.white_base_check.setToolTip(
+            "Capture: neutral clay turnaround for the repaint.\n"
+            "Projection: white base under the planar layers so the old texture "
+            "never shows through.")
+        layout.addWidget(self.white_base_check)
+
+        layout.addWidget(QtWidgets.QLabel("Texture sets:"))
+        self._set_checks = {}
+        # Kept so refresh_sets() can insert and remove boxes in place instead of rebuilding
+        # the whole panel. _sets_layout_index is the position the first checkbox occupies.
+        self._sets_layout = layout
+        self._sets_layout_index = layout.count()
+        for name in self._texture_set_names():
+            box = QtWidgets.QCheckBox(name)
+            box.setChecked(not _is_eyes(name))
+            self._set_checks[name] = box
+            layout.addWidget(box)
+
+        self.status = QtWidgets.QLabel("Ready.")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        layout.addStretch(1)
+
+    def _texture_set_names(self):
+        try:
+            return [t.name for t in sp_textureset.all_texture_sets()]
+        except Exception:
+            traceback.print_exc()
+            return []
+
+    def _status(self, text):
+        self.status.setText(text)
+
+    def _busy(self):
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+
+    def _unbusy(self):
+        QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _selected_sets(self):
+        return [n for n, box in self._set_checks.items() if box.isChecked()]
+
+    def refresh_sets(self):
+        """Rebuild the Texture Set checkboxes from the currently open project.
+
+        This has to be callable long after __init__: start_plugin() runs at Painter startup,
+        before any .spp is open, so _texture_set_names() returns [] and the panel would
+        otherwise keep an empty checkbox list forever. The symptom is every drop failing with
+        "No texture set selected." even though the project plainly has sets, and
+        switching .spp files leaving stale names on screen.
+
+        Checked state is preserved for sets that still exist, so a refresh triggered by an
+        unrelated event does not silently change what the user selected.
+        """
+        names = self._texture_set_names()
+        if [n for n in names] == list(self._set_checks):
+            return
+
+        previous = {n: box.isChecked() for n, box in self._set_checks.items()}
+        for box in self._set_checks.values():
+            box.setParent(None)
+            box.deleteLater()
+        self._set_checks = {}
+
+        insert_at = self._sets_layout_index
+        for offset, name in enumerate(names):
+            box = QtWidgets.QCheckBox(name)
+            box.setChecked(previous.get(name, not _is_eyes(name)))
+            self._set_checks[name] = box
+            self._sets_layout.insertWidget(insert_at + offset, box)
+
+    def _on_capture(self):
+        self.refresh_sets()
+        self._busy()
+        try:
+            self._capture_impl()
+        except Exception as exc:
+            traceback.print_exc()
+            self._status("Error: %s" % exc)
+        finally:
+            self._unbusy()
+
+    def _capture_impl(self):
+        bounds = _find_clean_model_bounds()
+        scene = _scene_bounds()
+
+        cam = sp_display.Camera.get_default_camera()
+        original = {
+            "position": list(cam.position),
+            "rotation": list(cam.rotation),
+            "projection_type": cam.projection_type,
+            "orthographic_height": cam.orthographic_height,
+            "field_of_view": cam.field_of_view,
+        }
+
+        raw_dir = SESSION_DIR / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        poses = {}
+        raw_paths = {}
+        clay_layers = []
+        try:
+            # Give the repaint a neutral clay turnaround instead of the old brown paint.
+            # Two reasons: it stops the artwork inheriting the previous design, and
+            # the dark claws/muzzle (RGB ~30-42) no longer merge into Painter's
+            # (36,36,36) background, so the silhouette mask keeps its toes.
+            # 0.88 rather than pure white, so surface shading and AO stay readable.
+            if self.white_base_check.isChecked():
+                for set_name in _projection_sets(self._selected_sets() or
+                                                 self._texture_set_names()):
+                    try:
+                        texset = sp_textureset.TextureSet.from_name(set_name)
+                        # No set_active_stack here: each switch costs 1.6-10.5 s of texture
+                        # rebuild, and on capture this ran twice per set (insert + cleanup).
+                        stack = texset.get_stack()
+                        clay_layers.append(
+                            _insert_colour_fill(stack, "Gemini Capture Clay %s" % set_name,
+                                                0.88, matte=True))
+                    except Exception:
+                        traceback.print_exc()
+
+            # The capture must come from the 3D view, or it renders the flat UV
+            # atlas instead of the model.
+            _force_3d_viewport()
+
+            # Capture only the three real angles. Right is derived by mirroring in
+            # align_views, not captured here.
+            for pose in (POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES):
+                spec = _pose_camera_spec(
+                    pose, bounds["model_center"], bounds["model_size"],
+                    scene["radius"])
+                cam.position = list(spec["position"])
+                cam.rotation = list(spec["rotation"])
+                cam.projection_type = sp_display.CameraProjectionType.Orthographic
+                cam.orthographic_height = spec["orthographic_height"]
+
+                path = raw_dir / ("raw_%s.png" % pose)
+                if not _capture_viewport_exact(str(path), 1024, 1024):
+                    raise RuntimeError("capture failed for %s" % pose)
+                poses[pose] = spec
+                raw_paths[pose] = str(path)
+        finally:
+            # The clay is only for the capture; it must never be left on the model.
+            # Sweep every set that could have received one, not just the ones taken
+            # from the checkbox - a stale clay layer on Fluff survived once because
+            # cleanup only covered the selected sets.
+            for set_name in self._texture_set_names():
+                try:
+                    texset = sp_textureset.TextureSet.from_name(set_name)
+                    # No set_active_stack: the stack object works directly, and switching
+                    # here added a full rebuild per set to every capture.
+                    stack = texset.get_stack()
+                    for node in list(sp_layerstack.get_root_layer_nodes(stack)):
+                        if node.get_name().startswith("Gemini Capture Clay "):
+                            sp_layerstack.delete_node(node)
+                except Exception:
+                    traceback.print_exc()
+            cam.position = original["position"]
+            cam.rotation = original["rotation"]
+            cam.projection_type = original["projection_type"]
+            cam.orthographic_height = original["orthographic_height"]
+            cam.field_of_view = original["field_of_view"]
+
+        param = {
+            "out_dir": str(SESSION_DIR),
+            "raw": raw_paths,
+            "scene_center": scene["center"],
+            "scene_radius": scene["radius"],
+            "model_center": bounds["model_center"],
+            "model_size": bounds["model_size"],
+            "baked_group": bounds.get("group"),
+            "project_uuid": str(sp_project.get_uuid()),
+            "desktop_dir": str(_desktop_dir()),
+            "poses": poses,
+        }
+        param_path = SESSION_DIR / "pose_prep_param.json"
+        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+
+        python_exe = _find_system_python()
+        if not python_exe:
+            raise RuntimeError(
+                "No Python with numpy+PIL found - set 'python_exe' in "
+                "gemini_projector.json.")
+        script = _worker("pose_prep.py")
+        done = subprocess.run([python_exe, str(script), str(param_path)],
+                              capture_output=True, text=True, env=_worker_env())
+        if done.returncode != 0:
+            raise RuntimeError("pose_prep fehlgeschlagen: %s" % done.stderr[-800:])
+
+        self._session = json.loads(
+            (SESSION_DIR / "session.json").read_text(encoding="utf-8"))
+        sheet = self._session.get("contact_sheet")
+
+        note = "" if self._session.get("panel_margin_ok", True) else \
+            "\nAchtung: Subjekt beruehrt den Panelrand."
+        self._status("Contact-Sheet auf dem Desktop: %s%s" % (sheet, note))
+
+    # -------------------------------------------------------------- drop
+    def _on_paste(self):
+        """Take an image off the system clipboard and run it through the normal drop path.
+
+        This is the shortest loop available: copy the result in the image model's web UI,
+        paste here,
+        and the texture is applied - no file on the Desktop in between.
+        """
+        try:
+            clipboard = QtGui.QGuiApplication.clipboard()
+            image = clipboard.image() if clipboard is not None else None
+            if image is None or image.isNull():
+                # Some sources put the image on the clipboard as a pixmap only.
+                image = clipboard.pixmap() if clipboard is not None else None
+            path = _save_clipboard_image(image)
+            if not path:
+                self._status("Clipboard holds no image.")
+                return
+            self._status("Clipboard: %s" % Path(path).name)
+            self._on_drop([path])
+        except Exception as exc:
+            traceback.print_exc()
+            self._status("Paste failed: %s" % exc)
+
+    def _on_drop(self, paths):
+        # Refresh first: a drop can be the first interaction after opening a project, and the
+        # checkbox list would still be empty from startup.
+        self.refresh_sets()
+        self._busy()
+        try:
+            self._drop_impl(paths)
+        except Exception as exc:
+            traceback.print_exc()
+            self._status("Error: %s" % exc)
+        finally:
+            self._unbusy()
+
+    def _drop_impl(self, paths):
+        if not (SESSION_DIR / "session.json").exists():
+            raise RuntimeError("Capture the 3 poses first.")
+        selected = self._selected_sets()
+        if not selected:
+            raise RuntimeError("No texture set selected.")
+
+        param = {
+            "session": str(SESSION_DIR / "session.json"),
+            "out_dir": str(SESSION_DIR),
+            "dropped": paths,
+            "single_pose": POSE_BY_ANGLE[0],
+        }
+        param_path = SESSION_DIR / "align_param.json"
+        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+
+        # Align, unless this exact sheet was already aligned (cached by content hash).
+        if not _run_align(param_path):
+            raise RuntimeError("align_views fehlgeschlagen.")
+
+        # Bake a single multi-view atlas per set. This is the quality path: per texel it
+        # takes the camera that saw that surface most directly, so there is no planar
+        # smear and no seam banding between stacked views.
+        applied = _apply_multiview(selected, SESSION_DIR)
+        if applied:
+            self._status("Baked: %s" % ", ".join(applied))
+            return
+
+        # Fallback: without system Python there is no bake, so fall back to the stacked
+        # planar layers. Worse, but it still gets the artwork onto the model.
+        applied = _apply_views(SESSION_DIR, selected,
+                               use_white_base=self.white_base_check.isChecked())
+        self._status("Projected (no bake): %s" % ", ".join(applied))
+
+    # --------------------------------------------------------------- api
+    def _on_gemini(self, image_path):
+        api_key = (self._config.get("api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError("No API key set - Desktop mode active.")
+        model = self._config.get("model") or DEFAULT_MODEL
+        image_bytes = Path(image_path).read_bytes()
+        data = _call_gemini(api_key, model, PROMPT, image_bytes)
+        out = SESSION_DIR / ("gemini_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(base64.b64decode(data))
+        self._on_drop([str(out)])
+
+
+def _on_project_entered(*_args):
+    """Refresh the set checkboxes when a project is opened or switched.
+
+    start_plugin() runs at Painter startup with no project loaded, so the panel is built
+    against an empty texture-set list. Without this hook the checkboxes stay empty until
+    something else happens to call refresh_sets(), and every drop fails with
+    "No texture set selected." on a project that plainly has sets.
+
+    Guarded: the event API differs between Painter versions and a failure here must not stop
+    the plugin from loading. The lazy refresh in _on_drop and _on_capture is the backstop.
+    """
+    if _plugin_widget is None:
+        return
+    try:
+        _plugin_widget.refresh_sets()
+    except Exception:
+        traceback.print_exc()
+
+
+def start_plugin():
+    global _plugin_widget, _plugin_dock, _plugin_action
+
+    _plugin_widget = GeminiProjectorPanel()
+    _plugin_dock = sp_ui.add_dock_widget(_plugin_widget, sp_ui.UIMode.Edition)
+    _plugin_dock.setWindowTitle("Substance Projector")
+    _plugin_dock.setObjectName("gemini-projector-dock")
+    _plugin_dock.show()
+    _plugin_dock.raise_()
+
+    _plugin_action = QtGui.QAction("Substance Projector", None)
+    _plugin_action.triggered.connect(_toggle_dock)
+    sp_ui.add_action(sp_ui.ApplicationMenu.Window, _plugin_action)
+
+    # A project may already be open if the plugin is reloaded mid-session.
+    _on_project_entered()
+    try:
+        import substance_painter.event as sp_event
+        sp_event.DISPATCHER.connect(
+            sp_event.ProjectEditionEntered, _on_project_entered)
+    except Exception:
+        traceback.print_exc()
+
+
+def _toggle_dock():
+    if _plugin_dock is None:
+        return
+    if _plugin_dock.isVisible():
+        _plugin_dock.hide()
+    else:
+        _plugin_dock.show()
+        _plugin_dock.raise_()
+
+
+def close_plugin():
+    global _plugin_widget, _plugin_dock, _plugin_action
+
+    try:
+        import substance_painter.event as sp_event
+        sp_event.DISPATCHER.disconnect(
+            sp_event.ProjectEditionEntered, _on_project_entered)
+    except Exception:
+        # Not connected, or the event API differs - neither is worth reporting on shutdown.
+        pass
+
+    if _plugin_dock is not None:
+        sp_ui.delete_ui_element(_plugin_dock)
+    elif _plugin_widget is not None:
+        sp_ui.delete_ui_element(_plugin_widget)
+    if _plugin_action is not None:
+        _plugin_action.setParent(None)
+        _plugin_action.deleteLater()

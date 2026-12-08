@@ -1,0 +1,635 @@
+"""Align a returned image onto the reference silhouettes.
+
+Runs under the system Python. Takes the dropped file(s) plus the `session.json`
+that `pose_prep.py` wrote, and produces one RGBA image per view on a 3072x3072
+full-camera-frame canvas:
+
+* `aligned_front.png` / `aligned_left.png` / `aligned_back.png`
+* `aligned_right.png` - mirror of left, so the right flank needs no extra capture
+
+Handles three input shapes: a Front|Left|Back contact sheet, several single files,
+or one single view. The artwork's subject is warped onto the reference subject box,
+background halos are filled by edge bleed, and the alpha is the reference silhouette
+so the projection is bounded by the 3D mesh rather than by the artwork's contour.
+
+    python align_views.py <param.json>
+"""
+
+import json
+import os
+import sys
+
+import numpy as np
+from PIL import Image, ImageOps
+
+import pose_prep as pp
+
+# Resolution multiplier over the 1024 reference render.
+#
+# 3 was chosen when the worry was downsampling the artwork; measurement says the opposite
+# is true. The artwork's front-panel subject is only ~406x681 px, so DETAIL=3 blows it up
+# to 1182x2004 - nearly 3x, which invents no detail and costs ~7 s per align in
+# LANCZOS resizes, edge bleeding and alpha dilation over a 3072-square canvas.
+# DETAIL=2 still upsamples 1.9x and halves the work; the 2048 atlas cannot use more.
+DETAIL = 2
+CANVAS = 1024 * DETAIL
+
+# Maximum allowed differential stretch between the two axes when fitting an artwork view onto
+# the reference silhouette. Kept only for the legacy bbox path; the shipped path is now the
+# isotropic IoU solver below, which locks sx == sy by construction.
+ASPECT_TOLERANCE = 0.08
+BG_MATCH_THRESHOLD = 32
+ALPHA_DILATE = 4
+
+# Refuse to trust an IoU fit below this; an extremely stylised crop falls back to a plain
+# height match centred on ref_box.
+MIN_TRUSTED_IOU = 0.45
+
+
+# --------------------------------------------------------------- sheet split
+def _figure_bands(rgb, expect):
+    """Column bands that each hold one figure, found from empty gutters.
+
+    The image model returns a 3:1 sheet but does not space the figures at exact thirds - on a
+    measured example the three dogs sat at x 403-806, 1268-2341 and 2751-3213. Cutting
+    at w/3 sliced through two of them. So locate real content bands and split at the
+    midpoint of the empty gutter between them.
+    """
+    h, w, _ = rgb.shape
+    bg = pp.border_background(rgb)
+    fg = np.abs(rgb.astype(np.int16) - bg.astype(np.int16)).sum(axis=2) > 28
+    col_occ = fg.mean(axis=0)
+
+    present = col_occ > 0.012
+
+    # Suppress full-height vertical divider bars before splitting.
+    #
+    # Older sheets drew a 6 px divider between panels. A tail that comes within ~17 px of one
+    # then fuses the bar with the character, because the bar is background-coloured only along
+    # its own column - the merged band spans both and the split lands in the wrong place. A
+    # real figure is never almost entirely foreground in a run only a few pixels wide, so any
+    # narrow run that is >90% occupied is a bar, not a subject.
+    bar_max_w = max(16, w // 150)
+    x = 0
+    while x < w:
+        if not present[x]:
+            x += 1
+            continue
+        run_end = x
+        while run_end + 1 < w and present[run_end + 1]:
+            run_end += 1
+        run_w = run_end - x + 1
+        if run_w <= bar_max_w and col_occ[x:run_end + 1].mean() > 0.90:
+            present[x:run_end + 1] = False
+        x = run_end + 1
+
+    runs = []
+    start = None
+    for x in range(w):
+        if present[x] and start is None:
+            start = x
+        elif not present[x] and start is not None:
+            runs.append([start, x - 1])
+            start = None
+    if start is not None:
+        runs.append([start, w - 1])
+
+    if not runs:
+        return None
+
+    # Join bands separated by only a small gap (a thin divider bar inside a figure).
+    merged = []
+    for run in runs:
+        if merged and run[0] - merged[-1][1] < 40:
+            merged[-1][1] = run[1]
+        else:
+            merged.append(run)
+
+    if len(merged) < expect:
+        # Not separable by content - fall back to equal cells.
+        return None
+
+    # Keep the widest `expect` bands and put them back in left-to-right order.
+    widest = sorted(merged, key=lambda r: r[1] - r[0], reverse=True)[:expect]
+    widest.sort(key=lambda r: r[0])
+    return widest
+
+
+def split_sheet(rgb, expect):
+    """Split a contact sheet into `expect` panels, or None if it is not a sheet.
+
+    Handles a single row of panels (the three-view turnaround) and a 4x2 grid (the
+    eight-view turnaround). Panels come from the figures' actual column bands, not
+    from equal divisions, because the model's spacing is uneven.
+    """
+    h, w, _ = rgb.shape
+    aspect = w / float(max(h, 1))
+
+    rows = 2 if (expect > 4 and aspect < 3.0) else 1
+
+    if rows == 1 and aspect < 1.45:
+        return None
+    if rows == 2 and aspect < 1.5:
+        return None
+
+    panels = []
+
+    if rows == 1:
+        bands = _figure_bands(rgb, expect)
+        if bands is None:
+            return None
+        # Split at the midpoint of each gutter, so no figure is cut.
+        splits = [0]
+        for i in range(len(bands) - 1):
+            splits.append((bands[i][1] + bands[i + 1][0]) // 2)
+        splits.append(w)
+        for i in range(len(bands)):
+            x0, x1 = splits[i], splits[i + 1]
+            if x1 - x0 < 8:
+                return None
+            panels.append(rgb[:, x0:x1])
+    else:
+        cols = max(1, expect // rows)
+        cell_w = w // cols
+        cell_h = h // rows
+        for row in range(rows):
+            for col in range(cols):
+                x0 = col * cell_w
+                y0 = row * cell_h
+                inset = max(2, cell_w // 100)
+                panels.append(rgb[y0 + inset:y0 + cell_h - inset,
+                                  x0 + inset:x0 + cell_w - inset])
+
+    return panels if len(panels) == expect else None
+
+
+# ------------------------------------------------------- artwork subject mask
+def flood_background(rgb):
+    """Mask of pixels reachable from the border through background-like colour.
+
+    White fur inside the body must never be classified as a white background, so
+    reachability - not colour similarity alone - decides what is background.
+    """
+    bg = pp.border_background(rgb)
+    close = np.abs(rgb.astype(np.int16) - bg.astype(np.int16)).sum(axis=2) <= BG_MATCH_THRESHOLD
+
+    h, w = close.shape
+    scale = 4
+    sh, sw = h // scale, w // scale
+    small = close[: sh * scale, : sw * scale]
+    small = small.reshape(sh, scale, sw, scale).all(axis=(1, 3))
+
+    reach = np.zeros((sh, sw), dtype=bool)
+    reach[0, :] = small[0, :]
+    reach[-1, :] = small[-1, :]
+    reach[:, 0] = small[:, 0]
+    reach[:, -1] = small[:, -1]
+
+    while True:
+        grown = reach.copy()
+        grown[1:, :] |= reach[:-1, :]
+        grown[:-1, :] |= reach[1:, :]
+        grown[:, 1:] |= reach[:, :-1]
+        grown[:, :-1] |= reach[:, 1:]
+        grown &= small
+        if np.array_equal(grown, reach):
+            break
+        reach = grown
+
+    up = np.repeat(np.repeat(reach, scale, axis=0), scale, axis=1)
+    full = np.zeros((h, w), dtype=bool)
+    full[: up.shape[0], : up.shape[1]] = up
+    return full & close
+
+
+def artwork_box(rgb):
+    """Subject mask (border-flood + near-black) reduced to its main island, plus bbox.
+
+    The image model returns its art on a pure black background. Flooding from the border is
+    not enough on its own: black wedges enclosed by the silhouette - between the
+    legs, under the tail, in the crook of an elbow - are unreachable from the edge
+    and would be kept as "subject", then restored as true black and paint the model
+    black. Anything essentially black is therefore background too. The design's own
+    dark navy sums to ~80, well clear of the 30 threshold, so it survives.
+    """
+    bg = flood_background(rgb)
+    near_black = rgb.astype(np.int16).sum(axis=2) < 30
+    subject = ~bg & ~near_black
+
+    labels, blobs, (sh, sw) = pp._components(subject)
+    if not blobs:
+        return subject, [0, 0, rgb.shape[1], rgb.shape[0]]
+
+    main = max(blobs, key=lambda b: b["area"])
+    keep = np.repeat(np.repeat(labels == main["id"], pp.DOWNSAMPLE, axis=0),
+                     pp.DOWNSAMPLE, axis=1)
+    kept = np.zeros_like(subject)
+    kept[: keep.shape[0], : keep.shape[1]] = keep & subject[: keep.shape[0], : keep.shape[1]]
+
+    ys, xs = np.nonzero(kept)
+    if not len(xs):
+        return kept, [0, 0, rgb.shape[1], rgb.shape[0]]
+    return kept, [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+
+
+# ------------------------------------------------------------------ edge bleed
+def shift_bounded(a, dy, dx):
+    h, w = a.shape[:2]
+    out = np.zeros_like(a)
+    dy0, dy1 = max(0, dy), min(h, h + dy)
+    dx0, dx1 = max(0, dx), min(w, w + dx)
+    if dy0 >= dy1 or dx0 >= dx1:
+        return out
+    out[dy0:dy1, dx0:dx1] = a[dy0 - dy:dy1 - dy, dx0 - dx:dx1 - dx]
+    return out
+
+
+def bleed_edges(rgb, subject, iterations=12):
+    """Push artwork colour outward until *every* pixel holds real colour.
+
+    The artwork's contour routinely sits a few pixels inside or outside the 3D
+    silhouette. Without this the projection shows a light or dark rim at every
+    model edge - and worse, any pixel left unfilled stays pure black, which is what
+    blackened the hind paws where the reference silhouette extended past the artwork's
+    drawing.
+
+    Filling is done coarse-to-fine on a downscaled copy until no pixel is empty, so
+    the reach is unlimited rather than bounded by a fixed iteration count, then
+    refined at full resolution and the true foreground restored on top.
+    """
+    h, w = subject.shape
+    scale = 8
+    sh, sw = max(1, h // scale), max(1, w // scale)
+
+    small_rgb = np.asarray(
+        Image.fromarray(rgb, "RGB").resize((sw, sh), Image.BOX)).astype(np.float32)
+    small_mask = np.asarray(
+        Image.fromarray((subject * 255).astype(np.uint8), "L").resize(
+            (sw, sh), Image.BOX)) > 64
+
+    col = small_rgb * small_mask[..., None]
+    filled = small_mask.copy()
+
+    # Iterate until everything is filled; each pass grows one pixel, so this can
+    # never leave a black hole regardless of how far the silhouette differs.
+    while not filled.all():
+        acc = np.zeros_like(col)
+        cnt = np.zeros(filled.shape, dtype=np.float32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            wgt = shift_bounded(filled.astype(np.float32), dy, dx)
+            acc += shift_bounded(col, dy, dx) * wgt[..., None]
+            cnt += wgt
+        todo = (~filled) & (cnt > 0)
+        if not todo.any():
+            break
+        col[todo] = acc[todo] / cnt[todo][..., None]
+        filled[todo] = True
+
+    grown = np.asarray(Image.fromarray(
+        np.clip(col, 0, 255).astype(np.uint8), "RGB").resize((w, h), Image.LANCZOS))
+
+    # A 16-pass smoothing sweep used to run here over the whole canvas, recomputing
+    # `dilate_mask` every iteration. It cost ~1 s per view at 2048 square - the single
+    # biggest item in the align stage - and its benefit is invisible: the coarse fill is
+    # already smooth because it grows outward from the artwork, and fast_apply dilates
+    # again before baking. Dropped.
+    out = np.clip(grown, 0, 255).astype(np.uint8)
+    out[subject] = rgb[subject]
+    return out, np.ones_like(subject)
+
+
+def dilate_mask(mask, iterations):
+    out = mask.copy()
+    for _ in range(iterations):
+        grown = out.copy()
+        grown[1:, :] |= out[:-1, :]
+        grown[:-1, :] |= out[1:, :]
+        grown[:, 1:] |= out[:, :-1]
+        grown[:, :-1] |= out[:, 1:]
+        out = grown
+    return out
+
+
+# ------------------------------------------------------------------- alignment
+def _mask_at(mask, w, h):
+    """Resize a boolean mask to (w, h) and threshold back to bool."""
+    w = max(1, int(w))
+    h = max(1, int(h))
+    if mask.shape == (h, w):
+        return mask
+    img = Image.fromarray((mask.astype(np.uint8) * 255), "L").resize((w, h), Image.BILINEAR)
+    return np.asarray(img) > 127
+
+
+def paste_clipped(canvas, patch, px, py):
+    """Paste `patch` at (px, py), clipping any part that falls outside the canvas.
+
+    Returns the slice of the canvas that was actually written, as (y0, y1, x0, x1), or None
+    if nothing landed. Needed because the isotropic fit is allowed to extend slightly beyond
+    ref_box - a wider cheek tuft should land on the canvas, not force the whole subject to
+    shrink to stay inside a box.
+    """
+    ch, cw = canvas.shape[:2]
+    ph, pw = patch.shape[:2]
+    y0, x0 = py, px
+    y1, x1 = py + ph, px + pw
+    sy0, sx0 = max(0, y0), max(0, x0)
+    sy1, sx1 = min(ch, y1), min(cw, x1)
+    if sy1 <= sy0 or sx1 <= sx0:
+        return None
+    dy0, dx0 = sy0 - y0, sx0 - x0
+    patch_part = patch[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)]
+    canvas[sy0:sy1, sx0:sx1] = patch_part
+    return (sy0, sy1, sx0, sx1)
+
+
+def solve_isotropic_iou(art_mask, ref_mask, ref_box, ds=4):
+    """Fit the artwork silhouette to the reference silhouette with ONE uniform scale.
+
+    Returns (scale, px, py, iou) in reference-pixel units.
+
+    Why not bbox fitting: stretching art_box onto ref_box scales the axes independently, so a
+    generator that draws wider cheek fluff squashes the face. An earlier fix clamped the
+    ratio and letterboxed, which traded squashing for *shrinking the whole subject vertically*
+    - measured 10.7% shorter at +10% width and 16.7% at +18%, which pulls eyes and paws off
+    the mesh. Both are wrong because both derive the scale from the bbox extremes.
+
+    What works: score by silhouette INTERSECTION-OVER-UNION against one isotropic scale plus a
+    translation. The scale is then a property of the whole outline rather than of whichever
+    two pixels happen to stick out furthest, so added fur widens the subject without changing
+    its scale. sx == sy by construction, so aspect distortion is exactly zero.
+
+    The translation search is a cross-correlation, done with rfft2 because that evaluates every
+    shift at once: 32 scales at 256² plus one 1024² pass costs ~0.1 s, where testing the same
+    shifts directly would be tens of millions of operations per scale.
+    """
+    H, W = ref_mask.shape
+    ah, aw = art_mask.shape
+    rx0, ry0, rx1, ry1 = ref_box
+    rw, rh = max(rx1 - rx0, 1), max(ry1 - ry0, 1)
+
+    # Starting guess: the average of the two bbox ratios. Only a seed - the search decides.
+    s0 = 0.5 * (rh / float(max(ah, 1)) + rw / float(max(aw, 1)))
+
+    hh, ww = max(1, H // ds), max(1, W // ds)
+    rm = _mask_at(ref_mask, ww, hh).astype(np.float32)
+    rm_sum = float(rm.sum())
+    F_rm = np.fft.rfft2(rm)
+
+    def evaluate(s, radius_cells, level_ds):
+        """Best (iou, px, py) for one scale, searching a local window of shifts."""
+        lh, lw = max(1, H // level_ds), max(1, W // level_ds)
+        r = rm if level_ds == ds else _mask_at(ref_mask, lw, lh).astype(np.float32)
+        r_sum = rm_sum if level_ds == ds else float(r.sum())
+        f_r = F_rm if level_ds == ds else np.fft.rfft2(r)
+
+        nw = int(round(aw * s / level_ds))
+        nh = int(round(ah * s / level_ds))
+        nw = max(1, min(lw, nw))
+        nh = max(1, min(lh, nh))
+        am = _mask_at(art_mask, nw, nh).astype(np.float32)
+        a_sum = float(am.sum())
+        if a_sum <= 0 or r_sum <= 0:
+            return None
+
+        pad = np.zeros((lh, lw), dtype=np.float32)
+        pad[:nh, :nw] = am
+        corr = np.fft.irfft2(f_r * np.conj(np.fft.rfft2(pad)), s=(lh, lw))
+
+        # Expected paste position so the subject sits centred on ref_box.
+        cy = (ry0 + ry1) * 0.5 - ah * s * 0.5
+        cx = (rx0 + rx1) * 0.5 - aw * s * 0.5
+        pyc, pxc = cy / level_ds, cx / level_ds
+
+        y0 = max(0, int(round(pyc - radius_cells)))
+        y1 = min(lh, int(round(pyc + radius_cells)) + 1)
+        x0 = max(0, int(round(pxc - radius_cells)))
+        x1 = min(lw, int(round(pxc + radius_cells)) + 1)
+        if y1 <= y0 or x1 <= x0:
+            return None
+
+        sub = corr[y0:y1, x0:x1]
+        flat = int(np.argmax(sub))
+        dy, dx = divmod(flat, sub.shape[1])
+        inter = float(sub[dy, dx])
+        iou = inter / max(r_sum + a_sum - inter, 1e-6)
+        return iou, float(s), (x0 + dx) * level_ds, (y0 + dy) * level_ds
+
+    def best_of(results):
+        return max(results, key=lambda r: r[0])
+
+    coarse = [r for r in (evaluate(float(s), 20, ds)
+                          for s in s0 * np.linspace(0.85, 1.15, 19)) if r]
+    if not coarse:
+        # Nothing scored at all - fall back to a plain height match.
+        s = rh / float(max(ah, 1))
+        return s, int(round((rx0 + rx1) * 0.5 - aw * s * 0.5)), \
+            int(round((ry0 + ry1) * 0.5 - ah * s * 0.5)), 0.0
+
+    best = best_of(coarse)
+
+    fine = [r for r in (evaluate(float(s), 20, ds)
+                        for s in best[1] * np.linspace(0.97, 1.03, 13)) if r]
+    if fine:
+        best = best_of(fine + [best])
+
+    # Final 1-pixel refinement at full reference resolution around the winning shift.
+    refined = evaluate(best[1], 4, 1)
+    if refined and refined[0] >= best[0]:
+        best = refined
+
+    iou, s, px, py = best
+
+    if iou < MIN_TRUSTED_IOU:
+        s = rh / float(max(ah, 1))
+        px = int(round((rx0 + rx1) * 0.5 - aw * s * 0.5))
+        py = int(round((ry0 + ry1) * 0.5 - ah * s * 0.5))
+
+    return float(s), int(px), int(py), float(iou)
+
+
+def align_view(art_rgb, session, pose, out_path):
+    """Warp one artwork view onto its reference silhouette and save it RGBA."""
+    subject_mask, art_box = artwork_box(art_rgb)
+    ax0, ay0, ax1, ay1 = art_box
+    if ax1 <= ax0 or ay1 <= ay0:
+        raise SystemExit("no subject found in artwork")
+
+    ref = session["poses"][pose]
+    rx0, ry0, rx1, ry1 = ref["ref_box"]
+    aw = ax1 - ax0
+    ah = ay1 - ay0
+
+    crop = art_rgb[ay0:ay1, ax0:ax1]
+    crop_mask = subject_mask[ay0:ay1, ax0:ax1]
+
+    # Fit with ONE uniform scale, chosen to maximise silhouette overlap.
+    #
+    # The two earlier approaches are both wrong and both are recorded here because they look
+    # reasonable:
+    #
+    #   * Resize straight onto (target_w, target_h): scales the axes independently, so added
+    #     cheek fluff squashes the face inward.
+    #   * Clamp the ratio and letterbox: fixes the squash but shrinks the whole subject
+    #     vertically instead. Measured 10.7% shorter at +10% width and 16.7% at +18%, which
+    #     drags eyes and paws off the mesh.
+    #
+    # Neither is needed when the scale is solved from the silhouette: sx == sy by
+    # construction, and the scale is set by the whole outline rather than by whichever two
+    # pixels stick out furthest.
+    ref_mask_px = np.asarray(
+        Image.open(ref["mask"]).convert("L")) > 127
+    best_s, fit_px, fit_py, fit_iou = solve_isotropic_iou(crop_mask, ref_mask_px, ref["ref_box"])
+
+    new_w = max(1, int(round(aw * best_s * DETAIL)))
+    new_h = max(1, int(round(ah * best_s * DETAIL)))
+
+    art_img = Image.fromarray(crop, "RGB").resize((new_w, new_h), Image.LANCZOS)
+    mask_img = Image.fromarray((crop_mask * 255).astype(np.uint8), "L").resize(
+        (new_w, new_h), Image.LANCZOS)
+
+    art_rgb_w = np.asarray(art_img).copy()
+    art_mask_w = np.asarray(mask_img) > 127
+
+    # Fill the artwork's own background with nearby artwork colour before the
+    # reference alpha is applied, so no halo survives at the model edge.
+    bled, _filled = bleed_edges(art_rgb_w, art_mask_w)
+
+    canvas = np.zeros((CANVAS, CANVAS, 4), dtype=np.uint8)
+    px, py = fit_px * DETAIL, fit_py * DETAIL
+    # Clipped so a slightly-too-wide subject lands on the canvas instead of being cropped to
+    # ref_box. This is what lets extra fur exist without changing the character's scale.
+    paste_clipped(canvas[:, :, :3], bled, px, py)
+
+    # ALPHA_DILATE pushes the alpha a few pixels past the pasted rectangle, and the
+    # canvas there is still zero-filled - which shows up as black pixels *inside* the
+    # alpha and blackens the model's rim. Extend the paste's edge colour outward
+    # across the whole canvas before the alpha is applied.
+    pasted = np.zeros((CANVAS, CANVAS), dtype=bool)
+    paste_clipped(pasted, np.ones((new_h, new_w), dtype=bool), px, py)
+    if not pasted.all():
+        col_small = np.asarray(Image.fromarray(canvas[:, :, :3], "RGB").resize(
+            (CANVAS // 8, CANVAS // 8), Image.BOX)).astype(np.float32)
+        mask_small = np.asarray(Image.fromarray(
+            (pasted * 255).astype(np.uint8), "L").resize(
+            (CANVAS // 8, CANVAS // 8), Image.BOX)) > 64
+        filled = mask_small.copy()
+        while not filled.all():
+            acc = np.zeros_like(col_small)
+            cnt = np.zeros(filled.shape, dtype=np.float32)
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                wgt = shift_bounded(filled.astype(np.float32), dy, dx)
+                acc += shift_bounded(col_small, dy, dx) * wgt[..., None]
+                cnt += wgt
+            todo = (~filled) & (cnt > 0)
+            if not todo.any():
+                break
+            col_small[todo] = acc[todo] / cnt[todo][..., None]
+            filled[todo] = True
+        grown_canvas = np.asarray(Image.fromarray(
+            np.clip(col_small, 0, 255).astype(np.uint8), "RGB").resize(
+            (CANVAS, CANVAS), Image.LANCZOS))
+        canvas[:, :, :3] = np.where(pasted[..., None], canvas[:, :, :3], grown_canvas)
+
+    ref_mask = np.asarray(Image.open(ref["mask"]).convert("L").resize(
+        (CANVAS, CANVAS), Image.LANCZOS)) > 127
+
+    # Alpha must be the INTERSECTION of "where the artwork actually has colour" and the
+    # reference silhouette - not the reference silhouette on its own.
+    #
+    # Taking ref_mask alone made alpha larger than the artwork's own shape wherever the
+    # generated pose is slimmer than the render. Those extra pixels sit on the zero-filled
+    # canvas, so the model edge picked up near-black - measured p1 32.7 against the source
+    # panel's 69.7, and 14.5% of the front view under luminance 100 versus 3.9% in the
+    # source. That is the dark rim every bake was reproducing.
+    present = np.zeros((CANVAS, CANVAS), dtype=bool)
+    paste_clipped(present, art_mask_w, px, py)
+    alpha = dilate_mask(ref_mask, ALPHA_DILATE) & dilate_mask(present, ALPHA_DILATE)
+    canvas[:, :, 3] = np.where(alpha, 255, 0).astype(np.uint8)
+
+    # Hard-off the outermost border so nothing clamps at the frame edge.
+    canvas[:2, :, 3] = 0
+    canvas[-2:, :, 3] = 0
+    canvas[:, :2, 3] = 0
+    canvas[:, -2:, 3] = 0
+
+    Image.fromarray(canvas, "RGBA").save(out_path, "PNG")
+    return {"pose": pose, "out": out_path,
+            "art_box": art_box, "ref_box": ref["ref_box"],
+            "scale": round(float(best_s), 5),
+            "paste": [int(px), int(py)],
+            "iou": round(float(fit_iou), 4),
+            "target": [new_w, new_h]}
+
+
+def main():
+    # utf-8-sig: PowerShell's Set-Content writes a BOM, and a plain json.load rejects it
+    # with "Unexpected UTF-8 BOM". Tolerating it makes the script usable from either
+    # caller instead of only from the plugin.
+    with open(sys.argv[1], "r", encoding="utf-8-sig") as fh:
+        param = json.load(fh)
+
+    session_path = param["session"]
+    with open(session_path, "r", encoding="utf-8-sig") as fh:
+        session = json.load(fh)
+
+    out_dir = param["out_dir"]
+    os.makedirs(out_dir, exist_ok=True)
+
+    dropped = param["dropped"]
+    panels = None
+    mode = "unknown"
+
+    panel_order = session.get("panel_order") or list(session["poses"])
+
+    if len(dropped) == 1:
+        rgb = np.asarray(Image.open(dropped[0]).convert("RGB"))
+        panels = split_sheet(rgb, len(panel_order))
+        mode = "contact_sheet" if panels else "single_view"
+    else:
+        mode = "multiple_files"
+
+    results = []
+
+    if mode == "contact_sheet":
+        for pose, panel in zip(panel_order, panels):
+            out_path = os.path.join(out_dir, "aligned_%s.png" % pose)
+            results.append(align_view(panel, session, pose, out_path))
+    elif mode == "single_view":
+        pose = param.get("single_pose") or panel_order[0]
+        out_path = os.path.join(out_dir, "aligned_%s.png" % pose)
+        results.append(align_view(np.asarray(Image.open(dropped[0]).convert("RGB")),
+                                  session, pose, out_path))
+    else:
+        # Match a file to a pose by angle or by the pose name in the filename.
+        by_pose = {}
+        for path in dropped:
+            base = os.path.basename(path).lower()
+            for pose in panel_order:
+                angle = str(session["poses"][pose].get("angle_deg", ""))
+                if pose in base or (angle and angle in base):
+                    by_pose[pose] = path
+                    break
+        missing = [p for p in panel_order if p not in by_pose]
+        if missing:
+            raise SystemExit("could not map dropped files to poses; missing: %s" % missing)
+        for pose in panel_order:
+            rgb = np.asarray(Image.open(by_pose[pose]).convert("RGB"))
+            out_path = os.path.join(out_dir, "aligned_%s.png" % pose)
+            results.append(align_view(rgb, session, pose, out_path))
+
+    # Right is never captured - it is the left view mirrored, as requested. Without
+    # this the right flank has no view at all and renders as bare white base, which
+    # is exactly what happened when the mirror was removed.
+    left_path = os.path.join(out_dir, "aligned_view090.png")
+    if os.path.exists(left_path):
+        mirror_path = os.path.join(out_dir, "aligned_view270.png")
+        ImageOps.mirror(Image.open(left_path)).save(mirror_path, "PNG")
+        results.append({"pose": "view270", "out": mirror_path,
+                        "mirrored_from": "view090"})
+
+    print(json.dumps({"mode": mode, "results": results}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
