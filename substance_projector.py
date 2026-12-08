@@ -1,4 +1,4 @@
-"""Substance Projector for Substance 3D Painter 12.x.
+﻿"""Substance Projector for Substance 3D Painter 12.x.
 
 Capture three fixed orthographic poses (front / left / back) of the assembled model,
 write them to the Desktop as one contact sheet, and project the returned artwork back
@@ -76,6 +76,23 @@ CAPTURE_ANGLES = (0, 90, 180)
 POSE_BY_ANGLE = {0: "view000", 90: "view090", 180: "view180"}
 POSE_ANGLE = {"view000": 0.0, "view090": 90.0, "view180": 180.0,
               "view270": 270.0}
+
+# Pitched views. The three level views cannot see the top of the back or the underside, so
+# those surfaces never get artwork - measured on the real bake, Body coverage plateaued at
+# 38.5% and the tail rendered flat grey because no camera ever saw its upper side.
+#
+# Each entry is (yaw, pitch) in degrees: the model is orbited to `yaw` then raised by
+# `pitch`. Only two, because each extra view costs a capture plus another projection cone
+# to reconcile. Up-front catches the back, tail top and ear inners; down-front catches the
+# belly, chin and paw undersides.
+PITCH_POSES = {
+    "view000up": {"yaw": 0.0, "pitch": 40.0},
+    "view000down": {"yaw": 0.0, "pitch": -40.0},
+}
+
+# Every pose that is captured from the model. Right (view270) is mirrored from left, never
+# captured.
+CAPTURED_POSES = tuple(POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES) + tuple(PITCH_POSES)
 
 # Projection order, BOTTOM of the stack first. insert_fill places each layer at index
 # 0, so the last name here ends up on top. Front must win over back: an earlier order
@@ -420,17 +437,37 @@ def _pose_camera_spec(pose_name, model_center, model_size, scene_radius):
 
     # Distance only has to clear the model; orthographic scale does not depend on it.
     distance = max(scene_radius * 4.0, span * 2.0)
-    yaw = math.radians(LAYER_YAW[pose_name])
-    position = [
-        model_center[0] + distance * math.sin(yaw),
-        model_center[1],
-        model_center[2] + distance * math.cos(yaw),
-    ]
+
+    pitched = PITCH_POSES.get(pose_name)
+    if pitched:
+        yaw = math.radians(pitched["yaw"])
+        pitch = math.radians(pitched["pitch"])
+        # Orbit at elevation: the camera sits above or below the model centre, looking
+        # down (or up) at it. cos(pitch) shrinks the horizontal radius so the total
+        # distance stays fixed; sin(pitch) sets the height.
+        radius = distance * math.cos(pitch)
+        position = [
+            model_center[0] + radius * math.sin(yaw),
+            model_center[1] + distance * math.sin(pitch),
+            model_center[2] + radius * math.cos(yaw),
+        ]
+        rotation = [float(-pitched["pitch"]), float(pitched["yaw"]), 0.0]
+        angle_deg = float(pitched["yaw"])
+    else:
+        yaw = math.radians(LAYER_YAW[pose_name])
+        position = [
+            model_center[0] + distance * math.sin(yaw),
+            model_center[1],
+            model_center[2] + distance * math.cos(yaw),
+        ]
+        rotation = list(LAYER_ROTATION[pose_name])
+        angle_deg = LAYER_YAW[pose_name]
 
     return {
         "position": [float(v) for v in position],
-        "rotation": list(LAYER_ROTATION[pose_name]),
-        "angle_deg": LAYER_YAW[pose_name],
+        "rotation": rotation,
+        "angle_deg": angle_deg,
+        "pitch_deg": float(pitched["pitch"]) if pitched else 0.0,
         "orthographic_height": float(ortho_height),
         "fov": 0.0,
         "target_world": [float(v) for v in model_center],
@@ -644,7 +681,27 @@ def _insert_colour_fill(stack, name, level, matte=False):
 
 
 def _projection_sets(set_names):
+    """Sets that get the ARTWORK projected onto them: body, fur, and anything similar.
+
+    Eyes are deliberately excluded. They are their own texture set, and the artwork carries
+    no iris or pupil - projecting the body sheet across the eyeballs produced flat tan skin
+    with black smears, which is nothing like an eye. Eyes are painted by
+    _paint_eye_texture() from a dedicated eye image instead, mapped into their own UV disks.
+    """
     return [n for n in set_names if not _is_eyes(n)]
+
+
+def _eye_sets(set_names):
+    return [n for n in set_names if _is_eyes(n)]
+
+
+def _bulk_sets(set_names):
+    """Sets made of solid surfaces, for the coverage report.
+
+    Separate from _projection_sets because "is this a thin card" changes how a bake is
+    measured, not whether it runs.
+    """
+    return [n for n in set_names if not _is_fluff(n)]
 
 
 def _bake_visibility_masks(aligned_dir):
@@ -1013,6 +1070,11 @@ def _set_map_path(set_name):
             session = json.loads(session_file.read_text(encoding="utf-8"))
             parts = []
             parts.append(repr([round(float(v), 3) for v in session["model_center"]]))
+            # The pose set itself is part of the fingerprint, not just the spans. Adding
+            # pitched views left every span unchanged, so the key stayed identical, the
+            # old 4-view map was reused, and the new captures were silently ignored - the
+            # bake kept reporting views=4 while 6 aligned images sat on disk.
+            parts.append("poses:" + ",".join(sorted(session.get("poses", {}))))
             for pose in sorted(session.get("poses", {})):
                 parts.append("%s:%.3f" % (pose, float(session["poses"][pose]["W_world"])))
             fingerprint = hashlib.sha256(
@@ -1243,8 +1305,16 @@ def _fast_apply_maps(sets):
     if not python_exe:
         return {}
 
-    views = [str(SESSION_DIR / ("aligned_%s.png" % p)) for p in LAYER_ORDER]
-    if not all(Path(v).exists() for v in views):
+    # Every aligned view that exists, not just the fixed LAYER_ORDER. Hardcoding the four
+    # level poses here meant the two pitched captures were made, aligned, and then ignored:
+    # the sampling map was rebuilt (so the cache looked fresh) but still described 4 views,
+    # and the flat tail never improved. Order is LAYER_ORDER first so the existing
+    # view indices stay stable, then anything else in a deterministic order.
+    ordered = list(LAYER_ORDER) + sorted(
+        p for p in CAPTURED_POSES if p not in LAYER_ORDER)
+    views = [str(SESSION_DIR / ("aligned_%s.png" % p)) for p in ordered]
+    views = [v for v in views if Path(v).exists()]
+    if len(views) < len(LAYER_ORDER):
         return {}
 
     out_dir = SESSION_DIR / "fast"
@@ -1445,6 +1515,78 @@ def _apply_atlases(atlases, tag="fast"):
     return applied
 
 
+def _paint_eye_texture(eye_colours=None, set_name="Eyes"):
+    """Paint a procedural eye into a set's own UV islands.
+
+    Eyes are not a projection problem, and they are not an image-mapping problem either.
+    Measured on this project: the Eyes set is a sphere unwrap - one 3D position appears up
+    to 32 times in UV, across four disk islands - so sampling a photo of an eye through that
+    mapping produced concentric rings no matter how the ray was cast.
+
+    On a sphere unwrap, UV distance from the island centre IS the polar angle from the front
+    pole. A radially symmetric texture is therefore exactly right: pupil at the centre, iris
+    around it, sclera and lid shadow at the edge. eye_worker.py draws that directly, so the
+    result is an eye on the ball and it cannot ring.
+
+    `eye_colours` overrides the defaults (iris_inner, iris_outer, pupil, sclera, rim) so a
+    different creature only needs different values.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        raise RuntimeError("No Python with numpy+PIL found for the eye pass.")
+
+    out_dir = SESSION_DIR / "eyes"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    mesh = WORK_DIR / "mv_mesh.obj"
+    if not mesh.exists():
+        sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
+
+    out_png = out_dir / ("eye_%s.png" % set_name.lower())
+    job = {
+        "mesh": str(mesh),
+        "material": _material_name(set_name),
+        "resolution": 2048,
+        "out": str(out_png),
+    }
+    if eye_colours:
+        job["colours"] = eye_colours
+    job_path = out_dir / "eye_job.json"
+    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+    done = subprocess.run([python_exe, str(_worker("eye_worker.py")), str(job_path)],
+                          capture_output=True, text=True, env=_worker_env())
+    (out_dir / "eye_error.txt").write_text(
+        "exit=%s\n\nSTDOUT:\n%s\n\nSTDERR:\n%s"
+        % (done.returncode, done.stdout[-2000:], done.stderr[-3000:]),
+        encoding="utf-8")
+    if done.returncode != 0:
+        raise RuntimeError("eye_worker failed: %s" % (done.stderr or done.stdout)[-600:])
+
+    texset = sp_textureset.TextureSet.from_name(set_name)
+    stack = texset.get_stack()
+    ident = sp_resource.import_project_resource(
+        str(out_png), sp_resource.Usage.TEXTURE,
+        name="projector_%s_eye" % set_name.lower()).identifier
+    if callable(ident):
+        ident = ident()
+
+    _delete_plugin_layers(stack)
+    with sp_layerstack.ScopedModification("Projector %s Eye" % set_name):
+        fill = sp_layerstack.insert_fill(
+            sp_layerstack.InsertPosition.from_textureset_stack(stack))
+        fill.set_name("Projector %s Eye" % set_name)
+        fill.active_channels = {sp_textureset.ChannelType.BaseColor}
+        fill.set_source(sp_textureset.ChannelType.BaseColor, ident)
+        # UV, not Planar: the worker already placed the art in this set's own islands.
+        fill.set_projection_mode(sp_layerstack.ProjectionMode.UV)
+        params = fill.get_projection_parameters()
+        params.uv_wrapping_mode = sp_layerstack.UVWrapMode.RepeatNone
+        params.filtering_mode = sp_layerstack.FilteringMode.BilinearHQ
+        fill.set_projection_parameters(params)
+    return "%s/eye" % set_name
+
+
 def _run_align(param_path):
     """Run align_views.py, skipping it when the same sheet was already aligned.
 
@@ -1514,10 +1656,17 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
     session = json.loads(session_file.read_text(encoding="utf-8"))
 
     resources = {}
-    for pose in LAYER_ORDER:
+    # Any aligned view that exists, in the same order the bake uses. A fixed LAYER_ORDER
+    # raised "missing aligned view" once the pose set changed, which took down the whole
+    # no-numpy fallback.
+    ordered = list(LAYER_ORDER) + sorted(
+        p for p in CAPTURED_POSES if p not in LAYER_ORDER)
+    present = [p for p in ordered
+               if (Path(aligned_dir) / ("aligned_%s.png" % p)).exists()]
+    if not present:
+        raise RuntimeError("no aligned views in %s" % aligned_dir)
+    for pose in present:
         path = Path(aligned_dir) / ("aligned_%s.png" % pose)
-        if not path.exists():
-            raise RuntimeError("missing aligned view: %s" % path)
         ident = sp_resource.import_project_resource(
             str(path), sp_resource.Usage.TEXTURE, name="projector_%s" % pose).identifier
         if callable(ident):
@@ -1556,16 +1705,17 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
             if use_white_base:
                 _insert_colour_fill(stack, "Projector %s White Base" % set_name, 1.0)
 
-            for pose in LAYER_ORDER:
-                angles = LAYER_ANGLES[pose]
-                # The session only holds the three captured poses. Right (270) is a
-                # mirror of the left image, so it reuses the left pose's geometry -
-                # only the projection rotation differs.
+            for pose in present:
+                # Angles only exist for the four level poses; a pitched view has no
+                # hand-tuned cone, so it falls back to the same grazing angle as front.
+                angles = LAYER_ANGLES.get(pose) or LAYER_ANGLES["view000"]
+                # The session holds the captured poses. Right (270) is a mirror of the left
+                # image, so it reuses the left pose's geometry - only the rotation differs.
                 spec = session["poses"].get(pose)
                 if spec is None and pose == "view270":
                     spec = session["poses"].get("view090")
                 if spec is None:
-                    raise RuntimeError("session is missing pose %r" % pose)
+                    continue
                 fill = sp_layerstack.insert_fill(
                     sp_layerstack.InsertPosition.from_textureset_stack(stack))
                 fill.set_name("Projector %s %s" % (set_name, pose.capitalize()))
@@ -1574,7 +1724,7 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
                 _apply_exact_planar(
                     fill,
                     spec["target_world"],
-                    LAYER_ROTATION[pose],
+                    LAYER_ROTATION.get(pose, LAYER_ROTATION["view000"]),
                     spec["W_world"], spec["H_world"], spec["D_world"],
                     angles[kind], angles["hardness"],
                     angles.get("enabled", True))
@@ -1685,8 +1835,9 @@ def mcp_capture(white_base=True, size=1024):
 
         _force_3d_viewport()
 
-        # Front, back, left only. Right is mirrored from left by align_views.
-        for pose in (POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES):
+        # Front, back, left, plus the two pitched views that reach the back ridge and the
+        # underside. Right is mirrored from left by align_views.
+        for pose in CAPTURED_POSES:
             spec = _pose_camera_spec(pose, bounds["model_center"],
                                      bounds["model_size"], scene["radius"])
             cam.position = list(spec["position"])
@@ -1757,11 +1908,18 @@ def mcp_capture(white_base=True, size=1024):
     }
 
 
-def mcp_apply(sheet_path, sets=None):
+def mcp_apply(sheet_path, sets=None, eye_colours=None):
     """Run a dropped artwork sheet through align + bake onto the model.
 
-    This is the step Gemini must ask about before calling: it replaces the plugin's layers
-    on every projected set.
+    Body and fur sets get the artwork projected. Eye sets are handled separately and are
+    NEVER given the artwork: an eye needs an iris and a pupil, which a body sheet does not
+    contain - projecting it produced flat tan skin.
+
+    `eye_colours` paints the eyes (see _paint_eye_texture). Without it, eye sets are left
+    untouched and reported as skipped.
+
+    This is the step that must be confirmed before calling: it replaces the plugin's layers
+    on every set it touches.
     """
     if not sp_project.is_open():
         raise RuntimeError("No project is open in Substance Painter.")
@@ -1778,31 +1936,48 @@ def mcp_apply(sheet_path, sets=None):
         if unknown:
             raise RuntimeError("Unknown texture set(s): %s. Available: %s"
                                % (", ".join(unknown), ", ".join(available)))
-        chosen = _projection_sets(sets)
+        requested = list(sets)
     else:
-        chosen = _projection_sets(available)
-    if not chosen:
-        raise RuntimeError("No texture set to paint (all sets are excluded, e.g. Eyes).")
+        requested = list(available)
 
-    param = {
-        "session": str(SESSION_DIR / "session.json"),
-        "out_dir": str(SESSION_DIR),
-        "dropped": [str(sheet)],
-        "single_pose": POSE_BY_ANGLE[0],
-    }
-    param_path = SESSION_DIR / "align_param.json"
-    param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+    chosen = _projection_sets(requested)
+    eyes = _eye_sets(requested)
 
-    if not _run_align(param_path):
-        raise RuntimeError("align_views failed - see latest_session for details.")
+    applied = []
+    skipped = []
 
-    applied = _apply_multiview(chosen, SESSION_DIR)
-    mode = "baked"
+    if chosen:
+        param = {
+            "session": str(SESSION_DIR / "session.json"),
+            "out_dir": str(SESSION_DIR),
+            "dropped": [str(sheet)],
+            "single_pose": POSE_BY_ANGLE[0],
+        }
+        param_path = SESSION_DIR / "align_param.json"
+        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+
+        if not _run_align(param_path):
+            raise RuntimeError("align_views failed - see latest_session for details.")
+
+        applied.extend(_apply_multiview(chosen, SESSION_DIR) or
+                       _apply_views(SESSION_DIR, chosen, use_white_base=False))
+        mode = "baked" if applied else "projected"
+    else:
+        mode = "eyes-only"
+
+    # Eyes are a separate, non-projected pass.
+    if eyes:
+        if eye_colours is not None:
+            for set_name in eyes:
+                applied.append(_paint_eye_texture(eye_colours, set_name))
+        else:
+            skipped.extend(eyes)
+
     if not applied:
-        applied = _apply_views(SESSION_DIR, chosen, use_white_base=False)
-        mode = "projected"
+        raise RuntimeError("Nothing was applied - see skipped and the session logs.")
 
-    return {"applied": applied, "mode": mode, "sets": chosen, "sheet": str(sheet)}
+    return {"applied": applied, "mode": mode, "sets": chosen,
+            "eyes": eyes, "skipped": skipped, "sheet": str(sheet)}
 
 
 # ------------------------------------------------------------------ image model api
@@ -1938,7 +2113,7 @@ class ProjectorPanel(QtWidgets.QWidget):
         self._sets_layout_index = layout.count()
         for name in self._texture_set_names():
             box = QtWidgets.QCheckBox(name)
-            box.setChecked(not _is_eyes(name))
+            box.setChecked(True)
             self._set_checks[name] = box
             layout.addWidget(box)
 
@@ -1998,7 +2173,7 @@ class ProjectorPanel(QtWidgets.QWidget):
         insert_at = self._sets_layout_index
         for offset, name in enumerate(names):
             box = QtWidgets.QCheckBox(name)
-            box.setChecked(previous.get(name, not _is_eyes(name)))
+            box.setChecked(previous.get(name, True))
             self._set_checks[name] = box
             self._sets_layout.insertWidget(insert_at + offset, box)
 

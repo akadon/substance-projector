@@ -30,7 +30,9 @@ DOWNSAMPLE = 4
 DILATE_ITERS = 2
 CENTRE = (512, 512)
 MIN_BORDER = 24
-ORDER = ("view000", "view090", "view180")
+# Poses that get their own reference. Order matters only for the contact sheet layout:
+# the three level views read as a turnaround, the pitched ones are extra coverage.
+ORDER = ("view000", "view090", "view180", "view000up", "view000down")
 # The side view gives the cleanest height measurement for self-calibration.
 CALIBRATION_POSE = "view090"
 
@@ -242,29 +244,33 @@ def build_sheet(clean_by_pose, out_path, ref_boxes=None):
     if count == 3 and ref_boxes:
         return _build_turnaround_sheet(poses, clean_by_pose, ref_boxes, out_path)
 
-    if count <= 4:
-        cell = 1024
+    # Every pose in ONE row. A 4x2 grid for five poses leaves three empty black cells,
+    # and an image model fills empty cells with invented content - which the panel
+    # splitter then reads as a real view. A single row has no spare cells.
+    if count <= 5:
+        cell_w = 1024 if count <= 3 else 512
+        cell_h = 1024
         cols, rows = max(1, count), 1
     else:
-        cell = 512
+        cell_w = cell_h = 512
         cols, rows = 4, 2
 
-    sheet = Image.new("RGB", (cell * cols, cell * rows), BG_GREY)
+    sheet = Image.new("RGB", (cell_w * cols, cell_h * rows), BG_GREY)
 
     for index, pose in enumerate(poses):
         panel = Image.fromarray(clean_by_pose[pose], "RGB").resize(
-            (cell, cell), Image.LANCZOS)
+            (cell_w, cell_h), Image.LANCZOS)
         col = index % cols
         row = index // cols
-        sheet.paste(panel, (col * cell, row * cell))
+        sheet.paste(panel, (col * cell_w, row * cell_h))
 
     draw = ImageDraw(sheet)
     # Divider bars between columns and between rows, so the repaint keeps the panels apart.
     for col in range(1, cols):
-        x = col * cell - 3
+        x = col * cell_w - 3
         draw.rectangle([x, 0, x + 5, sheet.height - 1], fill=DIVIDER_GREY)
     for row in range(1, rows):
-        y = row * cell - 3
+        y = row * cell_h - 3
         draw.rectangle([0, y, sheet.width - 1, y + 5], fill=DIVIDER_GREY)
 
     sheet.save(out_path, "PNG")

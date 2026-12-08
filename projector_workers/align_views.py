@@ -125,7 +125,11 @@ def split_sheet(rgb, expect):
     h, w, _ = rgb.shape
     aspect = w / float(max(h, 1))
 
-    rows = 2 if (expect > 4 and aspect < 3.0) else 1
+    # A wide sheet is always ONE row, however many panels it holds. The old rule forced two
+    # rows whenever expect > 4 and the aspect was under 3.0, so a 5-panel single-row sheet
+    # (2560x1024, aspect 2.5) was cut into 4x2 cells that matched nothing - the split
+    # returned no panels at all and every pose silently kept its previous artwork.
+    rows = 2 if (expect > 5 and aspect < 3.0) else 1
 
     if rows == 1 and aspect < 1.45:
         return None
@@ -523,7 +527,14 @@ def align_view(art_rgb, session, pose, out_path):
 
     # Fill the artwork's own background with nearby artwork colour before the
     # reference alpha is applied, so no halo survives at the model edge.
-    bled, _filled = bleed_edges(art_rgb_w, art_mask_w)
+    #
+    # The radius has to cover the gap between the artwork's contour and the model's, not
+    # just a few pixels. A generated sheet is often noticeably slimmer than the render it
+    # is fitted to (Gemini draws its own cheetah), and with the old 48 px reach the gap
+    # beyond that came out as the neutral fill - visible as dark blobs along the muzzle,
+    # chest and flanks. 220 px at full resolution reaches across any realistic mismatch
+    # while staying bounded, so nothing is smeared across the whole canvas.
+    bled, _filled = bleed_edges(art_rgb_w, art_mask_w, radius=220)
 
     canvas = np.zeros((CANVAS, CANVAS, 4), dtype=np.uint8)
     px, py = fit_px * DETAIL, fit_py * DETAIL
@@ -548,7 +559,10 @@ def align_view(art_rgb, session, pose, out_path):
             (CANVAS // 8, CANVAS // 8), Image.BOX)) > 64
         filled = mask_small.copy()
         neutral = np.array([SCENE_BG, SCENE_BG, SCENE_BG], dtype=np.float32)
-        for _ in range(6):
+        # 24 passes on the 1/8 grid is 24*8 = 192 canvas pixels of reach, matching the
+        # 220 px bleed above closely enough that the two agree at the silhouette. Six
+        # passes left a visible dark collar where the artwork was slimmer than the model.
+        for _ in range(24):
             acc = np.zeros_like(col_small)
             cnt = np.zeros(filled.shape, dtype=np.float32)
             for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
