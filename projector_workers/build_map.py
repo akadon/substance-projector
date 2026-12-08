@@ -30,11 +30,11 @@ import multiview_worker as mv
 # The plugin passes them explicitly; the defaults only matter for a manual run.
 JDIR = os.environ.get(
     "GP_JDIR",
-    os.path.join(tempfile.gettempdir(), "gemini_projector", "latest_session",
+    os.path.join(tempfile.gettempdir(), "substance_projector", "latest_session",
                  "multiview", "Body"))
 OUT_DIR = os.environ.get(
     "GP_OUT_DIR",
-    os.path.join(tempfile.gettempdir(), "gemini_projector", "cache"))
+    os.path.join(tempfile.gettempdir(), "substance_projector", "cache"))
 
 # A triangle counts as "seen face-on" by a camera above this cosine. 0.35 is roughly
 # 70 degrees off-axis - past that a planar view contributes almost nothing but stretched

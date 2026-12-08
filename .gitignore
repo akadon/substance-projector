@@ -1,5 +1,5 @@
 __pycache__/
 *.py[cod]
 
-# The real config holds the Gemini API key. The example file is the template.
-gemini_projector.json
+# The real config holds the image-model API key. The example file is the template.
+substance_projector.json

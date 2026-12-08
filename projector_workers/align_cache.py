@@ -21,7 +21,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.environ.get(
     "GP_ALIGN_CACHE",
-    os.path.join(tempfile.gettempdir(), "gemini_projector", "cache", "align"))
+    os.path.join(tempfile.gettempdir(), "substance_projector", "cache", "align"))
 
 
 def sha256_file(path, chunk=1 << 20):

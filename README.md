@@ -14,7 +14,7 @@ Built and tested against Substance 3D Painter 12.1.5 (API 0.3.5).
    by dropping the file on the dock, dragging it out of the browser, or Copy Image →
    "Paste from clipboard".
 3. The plugin aligns the artwork to each silhouette, bakes one atlas per texture set and
-   replaces the set's BaseColor with a single `Gemini <Set> Baked` fill layer.
+   replaces the set's BaseColor with a single `Projector <Set> Baked` fill layer.
 
 The right view is never captured; it is the left image mirrored, so both flanks match.
 
@@ -30,8 +30,9 @@ The right view is never captured; it is the left image mirrored, so both flanks 
 
 ## Install
 
-Copy `gemini_projector.py`, `gemini_projector.json` (rename from `gemini_projector.example.json`,
-put your API key in it) and the `gemini_workers/` directory into Painter's
+Copy `substance_projector.py`, `substance_projector.json` (rename from
+`substance_projector.example.json`, put your API key in it) and the `projector_workers/`
+directory into Painter's
 `python/plugins/`, then restart Painter or toggle the plugin under the Python menu.
 
 The bake path needs an external Python with **numpy and PIL**. Without it the plugin falls back

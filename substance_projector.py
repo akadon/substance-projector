@@ -43,7 +43,7 @@ import substance_painter.ui as sp_ui
 
 CONFIG_FILE = Path(__file__).with_suffix(".json")
 DEFAULT_MODEL = "gemini-2.5-flash-image"
-WORK_DIR = Path(tempfile.gettempdir()) / "gemini_projector"
+WORK_DIR = Path(tempfile.gettempdir()) / "substance_projector"
 SESSION_DIR = WORK_DIR / "latest_session"
 # Where an image pasted or dragged straight out of a browser is written, since the pipeline
 # is path-based end to end.
@@ -562,8 +562,11 @@ def _apply_exact_planar(fill, target_world, rotation_deg, w_world, h_world, d_wo
     fill.set_projection_parameters(params)
 
 
-def _delete_gemini_layers(stack):
-    """Remove every previously applied Gemini layer from this set.
+def _delete_plugin_layers(stack):
+    """Remove every previously applied plugin layer from this set.
+
+    Matches both the current "Projector " prefix and the legacy "Gemini " one, so layers
+    saved by an older build are cleaned up too and cannot pile up beside the new ones.
 
     Matches by prefix only. An earlier version also matched the exact name "Fill", to sweep
     up a layer left behind by a run that inserted a fill and then failed before renaming it.
@@ -575,7 +578,7 @@ def _delete_gemini_layers(stack):
     """
     for node in list(sp_layerstack.get_root_layer_nodes(stack)):
         name = node.get_name()
-        if name.startswith("Gemini "):
+        if name.startswith(("Projector ", "Gemini ")):
             try:
                 sp_layerstack.delete_node(node)
             except Exception:
@@ -960,11 +963,11 @@ def _ensure_symmetric_environment():
         return "failed"
 
 
-WORKER_DIR = Path(__file__).parent / "gemini_workers"
+WORKER_DIR = Path(__file__).parent / "projector_workers"
 
 
 def _worker(name):
-    """Resolve a helper script inside gemini_workers/.
+    """Resolve a helper script inside projector_workers/.
 
     The helpers live in a SUBFOLDER with no __init__.py on purpose. Painter's plugin scanner
     (substance_painter_plugins._list_available_plugins) walks the plugins folder with
@@ -1250,8 +1253,10 @@ def _apply_atlases(atlases, tag="fast"):
     edits without the set ever becoming active. The active stack is left exactly as the user
     had it.
 
-    Reuses an existing "Gemini <set> Baked" layer when present (0.11 s vs 0.49 s to rebuild),
-    which also keeps whatever stack position the user gave it.
+    Reuses an existing "Projector <set> Baked" layer when present (0.11 s vs 0.49 s to
+    rebuild), which also keeps whatever stack position the user gave it. A layer saved by an
+    older build under the "Gemini <set> Baked" name is ADOPTED and renamed, so the saved
+    project migrates on the next drop instead of ending up with both.
     """
     applied = []
     # Lighting first: a directional environment makes one flank dark no matter how good the
@@ -1263,16 +1268,22 @@ def _apply_atlases(atlases, tag="fast"):
 
         ident = sp_resource.import_project_resource(
             atlas_path, sp_resource.Usage.TEXTURE,
-            name="gemini_%s_baked" % set_name).identifier
+            name="projector_%s_baked" % set_name).identifier
         if callable(ident):
             ident = ident()
 
         existing = None
+        legacy = None
         for node in sp_layerstack.get_root_layer_nodes(stack):
-            if node.get_name() != "Gemini %s Baked" % set_name:
+            name = node.get_name()
+            if name != "Projector %s Baked" % set_name and \
+                    name != "Gemini %s Baked" % set_name:
                 continue
-            if existing is None:
+            if existing is None and name.startswith("Projector "):
                 existing = node
+                continue
+            if legacy is None and name.startswith("Gemini "):
+                legacy = node
                 continue
             # More than one baked layer means an earlier run left a duplicate. Keep the
             # first and drop the rest so they cannot stack up over repeated applies.
@@ -1281,9 +1292,15 @@ def _apply_atlases(atlases, tag="fast"):
             except Exception:
                 traceback.print_exc()
 
+        if existing is None and legacy is not None:
+            existing = legacy
+            legacy = None
+
         if existing is not None:
             try:
-                with sp_layerstack.ScopedModification("Gemini %s %s" % (tag, set_name)):
+                with sp_layerstack.ScopedModification("Projector %s %s" % (tag, set_name)):
+                    if existing.get_name() != "Projector %s Baked" % set_name:
+                        existing.set_name("Projector %s Baked" % set_name)
                     existing.set_source(sp_textureset.ChannelType.BaseColor, ident)
                 applied.append("%s/updated" % set_name)
                 continue
@@ -1291,11 +1308,11 @@ def _apply_atlases(atlases, tag="fast"):
                 # Reusing is only an optimization; fall through to a clean rebuild.
                 traceback.print_exc()
 
-        _delete_gemini_layers(stack)
-        with sp_layerstack.ScopedModification("Gemini %s %s" % (tag, set_name)):
+        _delete_plugin_layers(stack)
+        with sp_layerstack.ScopedModification("Projector %s %s" % (tag, set_name)):
             fill = sp_layerstack.insert_fill(
                 sp_layerstack.InsertPosition.from_textureset_stack(stack))
-            fill.set_name("Gemini %s Baked" % set_name)
+            fill.set_name("Projector %s Baked" % set_name)
             fill.active_channels = {sp_textureset.ChannelType.BaseColor}
             fill.set_source(sp_textureset.ChannelType.BaseColor, ident)
             fill.set_projection_mode(sp_layerstack.ProjectionMode.UV)
@@ -1383,7 +1400,7 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
         if not path.exists():
             raise RuntimeError("missing aligned view: %s" % path)
         ident = sp_resource.import_project_resource(
-            str(path), sp_resource.Usage.TEXTURE, name="gemini_%s" % pose).identifier
+            str(path), sp_resource.Usage.TEXTURE, name="projector_%s" % pose).identifier
         if callable(ident):
             ident = ident()
         resources[pose] = ident
@@ -1394,7 +1411,7 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
             for pose, mask_path in _bake_visibility_masks(aligned_dir).items():
                 mid = sp_resource.import_project_resource(
                     mask_path, sp_resource.Usage.TEXTURE,
-                    name="gemini_vis_%s" % pose).identifier
+                    name="projector_vis_%s" % pose).identifier
                 if callable(mid):
                     mid = mid()
                 mask_ids[pose] = mid
@@ -1407,18 +1424,18 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
         # No set_active_stack: switching forces a texture rebuild (Body ~10 s, Fluff ~1.9 s).
         # The stack object works directly, and the user's active set stays untouched.
         stack = texset.get_stack()
-        _delete_gemini_layers(stack)
+        _delete_plugin_layers(stack)
 
         kind = "fluff" if _is_fluff(set_name) else "body"
 
         # One engine recompute and one Ctrl+Z per set.
-        with sp_layerstack.ScopedModification("Gemini Projection %s" % set_name):
+        with sp_layerstack.ScopedModification("Projector Projection %s" % set_name):
             # A flat white base under the projections, then the four planar layers
             # above it. Even with wide culling there are places no camera sees -
             # armpits, inner thighs, between the toes, the mouth slit - and without
             # this they keep the original brown paint.
             if use_white_base:
-                _insert_colour_fill(stack, "Gemini %s White Base" % set_name, 1.0)
+                _insert_colour_fill(stack, "Projector %s White Base" % set_name, 1.0)
 
             for pose in LAYER_ORDER:
                 angles = LAYER_ANGLES[pose]
@@ -1432,7 +1449,7 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
                     raise RuntimeError("session is missing pose %r" % pose)
                 fill = sp_layerstack.insert_fill(
                     sp_layerstack.InsertPosition.from_textureset_stack(stack))
-                fill.set_name("Gemini %s %s" % (set_name, pose.capitalize()))
+                fill.set_name("Projector %s %s" % (set_name, pose.capitalize()))
                 fill.active_channels = {sp_textureset.ChannelType.BaseColor}
                 fill.set_source(sp_textureset.ChannelType.BaseColor, resources[pose])
                 _apply_exact_planar(
@@ -1451,8 +1468,10 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
     return applied
 
 
-# ------------------------------------------------------------------ gemini api
-def _call_gemini(api_key, model, prompt, image_bytes):
+# ------------------------------------------------------------------ image model api
+# Calls the configured image-generation endpoint (currently Google's generateContent API;
+# DEFAULT_MODEL names the model). Swapping providers means replacing this one function.
+def _call_model(api_key, model, prompt, image_bytes):
     url = ("https://generativelanguage.googleapis.com/v1beta/models/"
            "%s:generateContent?key=%s" % (model, api_key))
     payload = {
@@ -1530,7 +1549,7 @@ def _save_clipboard_image(image):
         return None
 
 
-class GeminiProjectorPanel(QtWidgets.QWidget):
+class ProjectorPanel(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         self._config = _load_config()
@@ -1672,7 +1691,7 @@ class GeminiProjectorPanel(QtWidgets.QWidget):
                         # rebuild, and on capture this ran twice per set (insert + cleanup).
                         stack = texset.get_stack()
                         clay_layers.append(
-                            _insert_colour_fill(stack, "Gemini Capture Clay %s" % set_name,
+                            _insert_colour_fill(stack, "Projector Capture Clay %s" % set_name,
                                                 0.88, matte=True))
                     except Exception:
                         traceback.print_exc()
@@ -1709,7 +1728,8 @@ class GeminiProjectorPanel(QtWidgets.QWidget):
                     # here added a full rebuild per set to every capture.
                     stack = texset.get_stack()
                     for node in list(sp_layerstack.get_root_layer_nodes(stack)):
-                        if node.get_name().startswith("Gemini Capture Clay "):
+                        if node.get_name().startswith(("Projector Capture Clay ",
+                                                       "Gemini Capture Clay ")):
                             sp_layerstack.delete_node(node)
                 except Exception:
                     traceback.print_exc()
@@ -1738,7 +1758,7 @@ class GeminiProjectorPanel(QtWidgets.QWidget):
         if not python_exe:
             raise RuntimeError(
                 "No Python with numpy+PIL found - set 'python_exe' in "
-                "gemini_projector.json.")
+                "substance_projector.json.")
         script = _worker("pose_prep.py")
         done = subprocess.run([python_exe, str(script), str(param_path)],
                               capture_output=True, text=True, env=_worker_env())
@@ -1825,14 +1845,14 @@ class GeminiProjectorPanel(QtWidgets.QWidget):
         self._status("Projected (no bake): %s" % ", ".join(applied))
 
     # --------------------------------------------------------------- api
-    def _on_gemini(self, image_path):
+    def _on_generate(self, image_path):
         api_key = (self._config.get("api_key") or "").strip()
         if not api_key:
             raise RuntimeError("No API key set - Desktop mode active.")
         model = self._config.get("model") or DEFAULT_MODEL
         image_bytes = Path(image_path).read_bytes()
-        data = _call_gemini(api_key, model, PROMPT, image_bytes)
-        out = SESSION_DIR / ("gemini_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
+        data = _call_model(api_key, model, PROMPT, image_bytes)
+        out = SESSION_DIR / ("generated_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(base64.b64decode(data))
         self._on_drop([str(out)])
@@ -1860,10 +1880,10 @@ def _on_project_entered(*_args):
 def start_plugin():
     global _plugin_widget, _plugin_dock, _plugin_action
 
-    _plugin_widget = GeminiProjectorPanel()
+    _plugin_widget = ProjectorPanel()
     _plugin_dock = sp_ui.add_dock_widget(_plugin_widget, sp_ui.UIMode.Edition)
     _plugin_dock.setWindowTitle("Substance Projector")
-    _plugin_dock.setObjectName("gemini-projector-dock")
+    _plugin_dock.setObjectName("substance-projector-dock")
     _plugin_dock.show()
     _plugin_dock.raise_()
 

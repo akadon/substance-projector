@@ -1,13 +1,13 @@
 """Prepare clean reference poses for the repaint round-trip.
 
 Runs under the system Python (Painter's interpreter has no numpy/PIL). Takes the
-three raw viewport captures plus the pose metadata that `gemini_projector.py`
+three raw viewport captures plus the pose metadata that `substance_projector.py`
 recorded, and produces:
 
 * `mask_<pose>.png`  - 1024x1024 grayscale silhouette, exactly in the camera frame
 * `clean_<pose>.png` - 1024x1024 on neutral dark grey, exploded pieces erased
 * `session.json`     - scene/model bounds, camera specs, per-pose subject boxes
-* `gemini_poses_<stamp>.png` on the Desktop - Front | Left | Back contact sheet
+* `turnaround_<stamp>.png` on the Desktop - Front | Left | Back contact sheet
 
 The exploded duplicate (`body_low`, `Cube.002`) and any detached fragment are
 removed here, so the image the user sends for the repaint shows only the assembled dog.
@@ -351,7 +351,7 @@ def main():
     stamp = time.strftime("%Y%m%d_%H%M%S")
     desktop = param["desktop_dir"]
     os.makedirs(desktop, exist_ok=True)
-    sheet_path = os.path.join(desktop, "gemini_poses_%s.png" % stamp)
+    sheet_path = os.path.join(desktop, "turnaround_%s.png" % stamp)
     build_sheet(clean_by_pose, sheet_path,
                 ref_boxes={p: session["poses"][p]["ref_box"] for p in clean_by_pose})
 
