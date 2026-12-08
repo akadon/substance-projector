@@ -1,4 +1,4 @@
-﻿"""Substance Projector for Substance 3D Painter 12.x.
+"""Substance Projector for Substance 3D Painter 12.x.
 
 Capture three fixed orthographic poses (front / left / back) of the assembled model,
 write them to the Desktop as one contact sheet, and project the returned artwork back
@@ -1098,11 +1098,65 @@ EXPLODED_GROUPS = ("body_low",)
 FUR_GROUPS = ("Cube.001",)
 FUR_DUPLICATES = ("Cube.002",)
 
-# Occlusion no longer hardcodes group names. The body bake is occluded by the assembled
-# model's own group (which contains the body AND its eyes), and never by the fur cards:
-# measured, including them costs 1.0% of body samples (203,142 -> 201,078), which is small
-# but unnecessary, and body skin painted under a fur card is invisible because the fur
-# renders on top in Painter anyway. See _bake_spec().
+# Occlusion is by the WHOLE assembled model, plus every other set's geometry that can sit in
+# front of it - the fur cards especially.
+#
+# The earlier version excluded the fur cards from the body bake's z-buffer, arguing that body
+# skin under a fur card is invisible anyway and including them cost 1.0% of samples. That
+# reasoning was wrong in a way that shows badly: without the cards in the z-buffer, a body
+# texel that is physically BEHIND a fur card samples the artwork straight through it and
+# takes the fur's colour. The body then carries cheetah-spot smears where the ruff and mane
+# cover it. Occluding with every other set costs a little coverage on hidden skin - which is
+# invisible - and removes the smear.
+def _bake_spec(set_name, base_group="Body"):
+    """Which faces a set bakes from, and which faces may hide them.
+
+    Returns (target_groups, target_materials, exclude_groups, occluder_groups,
+    occluder_materials, min_facing).
+
+    `base_group` is the assembled model's group, detected by _find_clean_model_bounds() rather
+    than assumed. It used to be the literal string "Body", which meant any project whose mesh
+    group is called something else - "Character", "Armor", "Head" - selected zero faces and
+    died with "no target faces".
+
+    The target is still selected by MATERIAL as well as group. The export contains two
+    `g Body_Body` blocks, the second under `usemtl Eyes` (1,792 faces); matching on the group
+    alone baked the eyeballs into the body atlas as four large grey discs.
+
+    The OCCLUDER is every other set as well as this one, so a surface hidden behind another
+    set cannot be sampled through it. One extra occluder group covers both directions: body
+    under fur (fur cards hide skin) and fur under body (the body hides the card roots), so
+    each set is baked against the same complete model and there is nothing left to smear.
+    """
+    exclude = list(EXPLODED_GROUPS) + list(FUR_DUPLICATES)
+    # How face-on a triangle must be before a camera may sample it directly.
+    #
+    # Solid meshes: 0.20 (~78 degrees). A triangle at 79-89.9 degrees is edge-on to that
+    # camera, so it covers a sliver of the artwork that then stretches across many UV texels -
+    # the smeared stripes along limb silhouettes. Rejecting it leaves a 2-texel seam for
+    # _grow_pyramid to close from clean neighbouring colour, which reads far better.
+    #
+    # Thin card sets: 0.03. A fur card IS edge-on by design, so a high floor would drop most of
+    # it and lose far more than the smear costs.
+    is_card = set_name.lower() == "fluff"
+    min_facing = 0.03 if is_card else 0.20
+    # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
+    material = _material_name(set_name)
+
+    # Everything that belongs to the character: the body group plus every fur group. Both
+    # are passed as occluders for EVERY set, so the z-buffer describes the real model and no
+    # set can be sampled through another.
+    #
+    # The dedupe compares against the fur groups only. `base_group` arrives as the OBJ group
+    # name ("Body_Body"), while FUR_GROUPS holds group names like "Cube.001" - filtering the
+    # fur list by base_group is what silently left the body bake with no fur occluder at all.
+    occluders = [base_group] + [g for g in FUR_GROUPS if g not in (base_group,)]
+
+    if is_card:
+        return (list(FUR_GROUPS), None, exclude, occluders, None, min_facing)
+    if set_name.lower() == "eyes":
+        return ([base_group], ["Eyes"], exclude, occluders, None, min_facing)
+    return ([base_group], [material], exclude, occluders, None, min_facing)
 
 
 def _base_group():
@@ -1134,47 +1188,6 @@ def _material_name(set_name):
     except Exception:
         traceback.print_exc()
         return set_name
-
-
-def _bake_spec(set_name, base_group="Body"):
-    """Which faces a set bakes from, and which faces may hide them.
-
-    Returns (target_groups, target_materials, exclude_groups, occluder_groups,
-    occluder_materials).
-
-    `base_group` is the assembled model's group, detected by _find_clean_model_bounds() rather
-    than assumed. It used to be the literal string "Body", which meant any project whose mesh
-    group is called something else - "Character", "Armor", "Head" - selected zero faces and
-    died with "no target faces".
-
-    The target is still selected by MATERIAL as well as group. The export contains two
-    `g Body_Body` blocks, the second under `usemtl Eyes` (1,792 faces); matching on the group
-    alone baked the eyeballs into the body atlas as four large grey discs.
-    """
-    exclude = list(EXPLODED_GROUPS) + list(FUR_DUPLICATES)
-    # How face-on a triangle must be before a camera may sample it directly.
-    #
-    # Solid meshes: 0.20 (~78 degrees). A triangle at 79-89.9 degrees is edge-on to that
-    # camera, so it covers a sliver of the artwork that then stretches across many UV texels -
-    # the smeared stripes along limb silhouettes. Rejecting it leaves a 2-texel seam for
-    # _grow_pyramid to close from clean neighbouring colour, which reads far better.
-    #
-    # Thin card sets: 0.03. A fur card IS edge-on by design, so a high floor would drop most of
-    # it and lose far more than the smear costs.
-    is_card = set_name.lower() == "fluff"
-    min_facing = 0.03 if is_card else 0.20
-    # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
-    material = _material_name(set_name)
-    if is_card:
-        return (list(FUR_GROUPS), None, exclude,
-                [base_group, "Cube.001"], None, min_facing)
-    if set_name.lower() == "eyes":
-        return ([base_group], ["Eyes"], exclude, [base_group], None, min_facing)
-    # Everything else: the set's own material, inside the assembled model, never hidden by fur.
-    # The occluder takes the whole group with no material filter, which on this model is the
-    # body plus its eyes (30,514 faces) and excludes the fur cards because they are a
-    # different group entirely.
-    return ([base_group], [material], exclude, [base_group], None, min_facing)
 
 
 def _build_set_map(set_name, map_path, python_exe):
