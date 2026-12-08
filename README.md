@@ -31,8 +31,8 @@ The right view is never captured; it is the left image mirrored, so both flanks 
 ## Install
 
 Copy `substance_projector.py`, `substance_projector.json` (rename from
-`substance_projector.example.json`, put your API key in it) and the `projector_workers/`
-directory into Painter's
+`substance_projector.example.json`, put your API key in it, and set `model` to the id your
+image API expects) and the `projector_workers/` directory into Painter's
 `python/plugins/`, then restart Painter or toggle the plugin under the Python menu.
 
 The bake path needs an external Python with **numpy and PIL**. Without it the plugin falls back

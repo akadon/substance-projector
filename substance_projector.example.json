@@ -1,4 +1,5 @@
 {
   "api_key": "",
+  "model": "",
   "prompt": "Repaint this creature. The image has three panels: left = front view, middle = left side view, right = back view. All three figures are aligned at the same height. Keep the exact silhouette, pose, camera framing and panel layout of each view - do not move, resize, crop, add or remove anything. The design must be seamless across all three views. Paint flat, soft, evenly lit base colour: no harsh cast shadows, no rim lighting, no specular highlights. Output the same three panels side by side, same overall size, solid #242424 dark grey background, no borders and no divider lines."
 }

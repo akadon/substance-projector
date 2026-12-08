@@ -42,7 +42,6 @@ import substance_painter.textureset as sp_textureset
 import substance_painter.ui as sp_ui
 
 CONFIG_FILE = Path(__file__).with_suffix(".json")
-DEFAULT_MODEL = "gemini-2.5-flash-image"
 WORK_DIR = Path(tempfile.gettempdir()) / "substance_projector"
 SESSION_DIR = WORK_DIR / "latest_session"
 # Where an image pasted or dragged straight out of a browser is written, since the pipeline
@@ -565,20 +564,18 @@ def _apply_exact_planar(fill, target_world, rotation_deg, w_world, h_world, d_wo
 def _delete_plugin_layers(stack):
     """Remove every previously applied plugin layer from this set.
 
-    Matches both the current "Projector " prefix and the legacy "Gemini " one, so layers
-    saved by an older build are cleaned up too and cannot pile up beside the new ones.
-
-    Matches by prefix only. An earlier version also matched the exact name "Fill", to sweep
-    up a layer left behind by a run that inserted a fill and then failed before renaming it.
-    That was destructive: "Fill" is the DEFAULT NAME Substance Painter gives a new fill
-    layer, and plenty of artists leave it, so a first drop on a set would permanently delete
-    the user's own work. The half-finished-apply case it was guarding against is already
-    covered - insert_fill and the rename run back to back inside one ScopedModification, so
-    a failure rolls the whole thing back rather than leaving a stray layer.
+    Matches the "Projector " prefix only. An earlier version also matched the exact name
+    "Fill", to sweep up a layer left behind by a run that inserted a fill and then failed
+    before renaming it. That was destructive: "Fill" is the DEFAULT NAME Substance Painter
+    gives a new fill layer, and plenty of artists leave it, so a first drop on a set would
+    permanently delete the user's own work. The half-finished-apply case it was guarding
+    against is already covered - insert_fill and the rename run back to back inside one
+    ScopedModification, so a failure rolls the whole thing back rather than leaving a stray
+    layer.
     """
     for node in list(sp_layerstack.get_root_layer_nodes(stack)):
         name = node.get_name()
-        if name.startswith(("Projector ", "Gemini ")):
+        if name.startswith("Projector "):
             try:
                 sp_layerstack.delete_node(node)
             except Exception:
@@ -1254,9 +1251,7 @@ def _apply_atlases(atlases, tag="fast"):
     had it.
 
     Reuses an existing "Projector <set> Baked" layer when present (0.11 s vs 0.49 s to
-    rebuild), which also keeps whatever stack position the user gave it. A layer saved by an
-    older build under the "Gemini <set> Baked" name is ADOPTED and renamed, so the saved
-    project migrates on the next drop instead of ending up with both.
+    rebuild), which also keeps whatever stack position the user gave it.
     """
     applied = []
     # Lighting first: a directional environment makes one flank dark no matter how good the
@@ -1273,17 +1268,11 @@ def _apply_atlases(atlases, tag="fast"):
             ident = ident()
 
         existing = None
-        legacy = None
         for node in sp_layerstack.get_root_layer_nodes(stack):
-            name = node.get_name()
-            if name != "Projector %s Baked" % set_name and \
-                    name != "Gemini %s Baked" % set_name:
+            if node.get_name() != "Projector %s Baked" % set_name:
                 continue
-            if existing is None and name.startswith("Projector "):
+            if existing is None:
                 existing = node
-                continue
-            if legacy is None and name.startswith("Gemini "):
-                legacy = node
                 continue
             # More than one baked layer means an earlier run left a duplicate. Keep the
             # first and drop the rest so they cannot stack up over repeated applies.
@@ -1292,15 +1281,9 @@ def _apply_atlases(atlases, tag="fast"):
             except Exception:
                 traceback.print_exc()
 
-        if existing is None and legacy is not None:
-            existing = legacy
-            legacy = None
-
         if existing is not None:
             try:
                 with sp_layerstack.ScopedModification("Projector %s %s" % (tag, set_name)):
-                    if existing.get_name() != "Projector %s Baked" % set_name:
-                        existing.set_name("Projector %s Baked" % set_name)
                     existing.set_source(sp_textureset.ChannelType.BaseColor, ident)
                 applied.append("%s/updated" % set_name)
                 continue
@@ -1728,8 +1711,7 @@ class ProjectorPanel(QtWidgets.QWidget):
                     # here added a full rebuild per set to every capture.
                     stack = texset.get_stack()
                     for node in list(sp_layerstack.get_root_layer_nodes(stack)):
-                        if node.get_name().startswith(("Projector Capture Clay ",
-                                                       "Gemini Capture Clay ")):
+                        if node.get_name().startswith("Projector Capture Clay "):
                             sp_layerstack.delete_node(node)
                 except Exception:
                     traceback.print_exc()
@@ -1849,7 +1831,12 @@ class ProjectorPanel(QtWidgets.QWidget):
         api_key = (self._config.get("api_key") or "").strip()
         if not api_key:
             raise RuntimeError("No API key set - Desktop mode active.")
-        model = self._config.get("model") or DEFAULT_MODEL
+        # The model id is provider-specific and lives in the config, not in code, so swapping
+        # providers means editing substance_projector.json rather than the plugin.
+        model = (self._config.get("model") or "").strip()
+        if not model:
+            raise RuntimeError(
+                "No image model set - add \"model\" to substance_projector.json.")
         image_bytes = Path(image_path).read_bytes()
         data = _call_model(api_key, model, PROMPT, image_bytes)
         out = SESSION_DIR / ("generated_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
