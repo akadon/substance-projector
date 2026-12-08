@@ -640,9 +640,28 @@ def main():
 
     panel_order = session.get("panel_order") or list(session["poses"])
 
+    # A 3-view sheet supplied for one texture set must split into 3, not into the 5 poses the
+    # session captured. Asking for 5 bands on a 3-panel sheet returns None, which silently
+    # degraded to single_view and left every other pose unaligned - the model then rendered
+    # with one view's art, or none.
+    #
+    # So try the requested count first, then the counts a sheet could plausibly hold, and use
+    # the first that splits cleanly. `param["panels"]` pins it when the caller knows.
     if len(dropped) == 1:
         rgb = np.asarray(Image.open(dropped[0]).convert("RGB"))
-        panels = split_sheet(rgb, len(panel_order))
+        wanted = param.get("panels")
+        # Try the pinned count, else the session's count, else any plausible sheet size. The
+        # first count that splits cleanly wins, and the pose list is trimmed to match.
+        candidates = [wanted] if wanted else [len(panel_order), 3, 4, 2]
+        panels = None
+        for n in candidates:
+            if not n:
+                continue
+            found = split_sheet(rgb, int(n))
+            if found:
+                panels = found
+                panel_order = panel_order[: len(found)]
+                break
         mode = "contact_sheet" if panels else "single_view"
     else:
         mode = "multiple_files"

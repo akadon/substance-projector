@@ -704,6 +704,19 @@ def _bulk_sets(set_names):
     return [n for n in set_names if not _is_fluff(n)]
 
 
+def _session_for(aligned_dir):
+    """The session file that describes `aligned_dir`.
+
+    Per-set artwork means each group aligns into its own directory, but the session (poses,
+    reference boxes, mask paths) is captured once and is shared. Prefer a session sitting
+    beside the views - the old single-directory layout - and fall back to the shared one.
+    """
+    local = Path(aligned_dir) / "session.json"
+    if local.exists():
+        return local
+    return SESSION_DIR / "session.json"
+
+
 def _bake_visibility_masks(aligned_dir):
     """Bake a per-view visibility mask so each layer only paints what its camera saw.
 
@@ -722,7 +735,7 @@ def _bake_visibility_masks(aligned_dir):
     if not python_exe:
         return {}
 
-    session = json.loads((Path(aligned_dir) / "session.json").read_text(encoding="utf-8"))
+    session = json.loads(_session_for(aligned_dir).read_text(encoding="utf-8"))
     mesh = WORK_DIR / "vis_mesh.obj"
     try:
         sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
@@ -859,7 +872,7 @@ def _bake_multiview_atlas(aligned_dir, sets, resolution=2048):
     if not python_exe:
         return {}
 
-    session = json.loads((Path(aligned_dir) / "session.json").read_text(encoding="utf-8"))
+    session = json.loads(_session_for(aligned_dir).read_text(encoding="utf-8"))
     center = session["model_center"]
     body_group = session.get("baked_group") or _find_clean_model_bounds().get("group")
 
@@ -1142,7 +1155,15 @@ def _bake_spec(set_name, base_group="Body"):
     # Thin card sets: 0.03. A fur card IS edge-on by design, so a high floor would drop most of
     # it and lose far more than the smear costs.
     is_card = set_name.lower() == "fluff"
-    min_facing = 0.03 if is_card else 0.20
+    # Solid meshes: 0.35 (~70 degrees). Raised from 0.20 after looking at the exported atlas:
+    # at 0.20 a triangle up to 78 degrees off-axis was still sampled, and its projection is
+    # a sliver that stretches across many UV texels - the long smears covering most of the
+    # Body atlas. Rejecting those leaves a seam for _grow_pyramid to close from clean
+    # neighbour colour, which reads as continuous fur instead of streaks.
+    #
+    # Thin card sets stay at 0.03: a fur card IS edge-on by design, so a high floor would
+    # drop most of it and lose more than the smear costs.
+    min_facing = 0.03 if is_card else 0.35
     # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
     material = _material_name(set_name)
 
@@ -1318,7 +1339,7 @@ def _content_addressed_atlas(set_name, stage_path):
     return final
 
 
-def _fast_apply_maps(sets):
+def _fast_apply_maps(sets, aligned_dir=None):
     """Generate one atlas per set from precomputed sampling maps - the fast path.
 
     The expensive part of a bake is deciding where each atlas texel reads from: 59k
@@ -1349,7 +1370,11 @@ def _fast_apply_maps(sets):
     ordered = list(LAYER_ORDER)
     if bool(_load_config().get("pitched_views", False)):
         ordered += sorted(p for p in CAPTURED_POSES if p not in LAYER_ORDER)
-    views = [str(SESSION_DIR / ("aligned_%s.png" % p)) for p in ordered]
+    # The aligned views for THIS group. Per-set artwork means Body and Fluff each have their
+    # own aligned directory, so reading the fixed session dir would feed one set's art to
+    # the other.
+    view_dir = Path(aligned_dir) if aligned_dir else SESSION_DIR
+    views = [str(view_dir / ("aligned_%s.png" % p)) for p in ordered]
     views = [v for v in views if Path(v).exists()]
     if len(views) < len(LAYER_ORDER):
         return {}
@@ -1675,7 +1700,7 @@ def _apply_multiview(sets, aligned_dir, resolution=2048):
     Prefers the cached-map fast path; falls back to a full bake when a set has no map
     yet, so a freshly loaded project still works on the first run.
     """
-    atlases = _fast_apply_maps(sets)
+    atlases = _fast_apply_maps(sets, aligned_dir)
     missing = [s for s in sets if s not in atlases]
     if missing:
         atlases.update(_bake_multiview_atlas(aligned_dir, missing, resolution))
@@ -1694,7 +1719,12 @@ def _apply_views(aligned_dir, set_names, use_white_base=True, use_visibility=Fal
     17.1% to 7.7% but hid 16.7% of artwork for 0.2% gained and dropped face saturation
     18.0 -> 14.4. Opt in only when investigating planar smearing.
     """
+    # The session file lives in the SHARED session dir, not the per-group aligned dir: the
+    # reference masks and poses are captured once and are the same for every group. Falling
+    # back keeps the old single-directory layout working.
     session_file = Path(aligned_dir) / "session.json"
+    if not session_file.exists():
+        session_file = SESSION_DIR / "session.json"
     session = json.loads(session_file.read_text(encoding="utf-8"))
 
     resources = {}
@@ -1950,7 +1980,64 @@ def mcp_capture(white_base=True, size=1024):
     }
 
 
-def mcp_apply(sheet_path, sets=None, eye_colours=None):
+def _render_set_sheet(set_name, size=None):
+    """Render ONE set's geometry in isolation as a 3-view shape sheet.
+
+    Painter cannot hide a set's mesh, so this comes from the exported OBJ. The Fluff set is
+    just the neck ruff and mane cards - projecting a whole-dog panel onto it stretched a
+    dog's chest over a collar, which is why it never looked right. Each set needs artwork
+    drawn for its own silhouette, and this is the reference to draw from.
+    """
+    python_exe = _find_system_python()
+    if not python_exe:
+        raise RuntimeError("No Python with numpy+PIL found.")
+
+    mesh = WORK_DIR / "mv_mesh.obj"
+    if not mesh.exists():
+        sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
+
+    out_dir = SESSION_DIR / "per_set"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / ("shape_%s.png" % set_name.lower())
+
+    job = {
+        "mesh": str(mesh),
+        "material": _material_name(set_name),
+        "exclude_groups": list(EXPLODED_GROUPS) + list(FUR_DUPLICATES),
+        "size": int(size or 640),
+        "out": str(out_png),
+    }
+    job_path = out_dir / ("shape_%s.job.json" % set_name.lower())
+    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+    done = subprocess.run(
+        [python_exe, str(_worker("per_set_render.py")), str(job_path)],
+        capture_output=True, text=True, env=_worker_env())
+    (out_dir / ("shape_%s.error.txt" % set_name.lower())).write_text(
+        "exit=%s\n\n%s\n\n%s" % (done.returncode, done.stdout[-1500:], done.stderr[-2000:]),
+        encoding="utf-8")
+    if done.returncode != 0 or not out_png.exists():
+        raise RuntimeError("per_set_render failed for %s: %s"
+                           % (set_name, (done.stderr or done.stdout)[-500:]))
+    return out_png
+
+
+def mcp_set_shapes(sets=None, size=640):
+    """Render a shape sheet for each requested set. No painting, safe to call freely."""
+    available = [t.name for t in sp_textureset.all_texture_sets()]
+    chosen = sets or available
+    unknown = [s for s in chosen if s not in available]
+    if unknown:
+        raise RuntimeError("Unknown set(s): %s" % ", ".join(unknown))
+    out = {}
+    for name in chosen:
+        if _is_eyes(name):
+            continue
+        out[name] = str(_render_set_sheet(name, size))
+    return {"sheets": out, "sets": [s for s in chosen if not _is_eyes(s)]}
+
+
+def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
     """Run a dropped artwork sheet through align + bake onto the model.
 
     Body and fur sets get the artwork projected. Eye sets are handled separately and are
@@ -1988,24 +2075,47 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None):
     applied = []
     skipped = []
 
-    if chosen:
+    # Per-set artwork. `sheet_for` maps a set name to its OWN sheet, which is the point:
+    # Fluff is only the neck ruff and mane, so a whole-dog panel stretches a chest over a
+    # collar. Sets not named in `sheet_for` fall back to `sheet_path`.
+    per_set_sheets = {}
+    if sheet_for:
+        for set_name, path in sheet_for.items():
+            if set_name not in chosen:
+                continue
+            p = Path(path)
+            if not p.exists():
+                raise RuntimeError("Sheet for %s not found: %s" % (set_name, path))
+            per_set_sheets[set_name] = p
+
+    groups = {}
+    for set_name in chosen:
+        groups.setdefault(per_set_sheets.get(set_name, sheet), []).append(set_name)
+
+    for group_sheet, group_sets in groups.items():
+        # Each group aligns into its OWN directory. align_views writes aligned_<pose>.png by
+        # fixed name, so two groups sharing one directory would have the second one's sheets
+        # overwrite the first before it was baked.
+        tag = group_sets[0].lower().replace(" ", "_")
+        group_dir = SESSION_DIR / ("aligned_%s" % tag)
+        group_dir.mkdir(parents=True, exist_ok=True)
         param = {
             "session": str(SESSION_DIR / "session.json"),
-            "out_dir": str(SESSION_DIR),
-            "dropped": [str(sheet)],
+            "out_dir": str(group_dir),
+            "dropped": [str(group_sheet)],
             "single_pose": POSE_BY_ANGLE[0],
         }
-        param_path = SESSION_DIR / "align_param.json"
+        param_path = group_dir / "align_param.json"
         param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
 
         if not _run_align(param_path):
-            raise RuntimeError("align_views failed - see latest_session for details.")
+            raise RuntimeError("align_views failed for %s - see %s"
+                               % (tag, group_dir))
 
-        applied.extend(_apply_multiview(chosen, SESSION_DIR) or
-                       _apply_views(SESSION_DIR, chosen, use_white_base=False))
-        mode = "baked" if applied else "projected"
-    else:
-        mode = "eyes-only"
+        applied.extend(_apply_multiview(group_sets, group_dir) or
+                       _apply_views(group_dir, group_sets, use_white_base=False))
+
+    mode = "baked" if applied else "eyes-only"
 
     # Eyes are a separate, non-projected pass.
     if eyes:

@@ -1,0 +1,252 @@
+"""Render ONE texture set's geometry in isolation, as a 3-view sheet.
+
+WHY THIS EXISTS
+Painter's Python API cannot hide a texture set's mesh - `save_viewport` renders whatever
+geometry is visible, and the only hide helper in Adobe's own tests hides layer STACKS, which
+changes texture, not geometry. So a per-set capture has to come from the exported OBJ, which
+carries per-material faces.
+
+WHY IT MATTERS (measured)
+The Fluff set is not a second skin - it is the neck ruff and mane cards only. Projecting a
+whole-dog artwork panel onto it therefore stretched a dog's chest across a ruff, which is why
+the fluff never looked right. Each set needs art drawn for its OWN silhouette.
+
+Renders three orthographic views (front, left, back) with lambert + depth shading so an image
+model can see the form it is asked to paint.
+
+    python per_set_render.py <job.json>
+"""
+
+import json
+import math
+import os
+import sys
+
+import numpy as np
+from PIL import Image
+
+SIZE = 1024
+
+
+def load_obj(path):
+    """Vertices, per-material triangles, and each triangle's group name."""
+    verts, faces = [], []
+    mtl = "?"
+    group = "?"
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("usemtl "):
+                mtl = line.split(None, 1)[1].strip()
+            elif line.startswith("g "):
+                group = line.split(None, 1)[1].strip()
+            elif line.startswith("v "):
+                p = line.split()
+                verts.append((float(p[1]), float(p[2]), float(p[3])))
+            elif line.startswith("f "):
+                idx = [int(t.split("/")[0]) - 1 for t in line.split()[1:]]
+                if len(idx) >= 3:
+                    faces.append((mtl, group, idx[:3]))
+    return np.asarray(verts, dtype=np.float64), faces
+
+
+def rotation(rot_deg):
+    rx, ry, rz = [math.radians(float(v)) for v in rot_deg]
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    mx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    my = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    mz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+    return mx @ my @ mz
+
+
+def render(V, tris, fog, rot_deg, size, span, centre, depth_range):
+    """Orthographic lambert + depth render of the given triangles."""
+    R = rotation(rot_deg)
+    P = V @ R
+
+    # Project onto the camera's own X/Y, not world X/Y. Using world axes squashed the model
+    # into a thin strip because the model's long axis is Z.
+    px = (P[:, 0] - centre[0]) / span * size + size / 2.0
+    py = size / 2.0 - (P[:, 1] - centre[1]) / span * size
+    pz = P[:, 2]
+
+    zbuf = np.full((size, size), -1e18, dtype=np.float64)
+    shade = np.zeros((size, size), dtype=np.float32)
+
+    # Camera looks along -Z, so the light comes from the viewer's upper left.
+    light = np.array([-0.35, 0.45, 1.0])
+    light /= np.linalg.norm(light)
+
+    for tri in tris:
+        x = px[tri]
+        y = py[tri]
+        z = pz[tri]
+        if x.max() < 0 or x.min() > size or y.max() < 0 or y.min() > size:
+            continue
+
+        x0 = max(0, int(np.floor(x.min())))
+        x1 = min(size, int(np.ceil(x.max())) + 1)
+        y0 = max(0, int(np.floor(y.min())))
+        y1 = min(size, int(np.ceil(y.max())) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        gx, gy = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
+        ax, ay, bx, by, cx, cy = x[0], y[0], x[1], y[1], x[2], y[2]
+        den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(den) < 1e-12:
+            continue
+        w0 = ((by - cy) * (gx - cx) + (cx - bx) * (gy - cy)) / den
+        w1 = ((cy - ay) * (gx - cx) + (ax - cx) * (gy - cy)) / den
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
+        if not inside.any():
+            continue
+
+        zz = w0[inside] * z[0] + w1[inside] * z[1] + w2[inside] * z[2]
+        yi = (y0 + (inside.nonzero()[0] // (x1 - x0))).astype(np.int64)
+        xi = (x0 + (inside.nonzero()[0] % (x1 - x0))).astype(np.int64)
+        closer = zz > zbuf[yi, xi]
+        if not closer.any():
+            continue
+
+        # Face normal in world space, rotated into camera space for lambert shading.
+        p3 = V[tri]
+        n = np.cross(p3[1] - p3[0], p3[2] - p3[0])
+        ln = np.linalg.norm(n)
+        if ln < 1e-12:
+            continue
+        n = (n / ln) @ R
+        intensity = float(np.clip(abs(n @ light), 0.18, 1.0))
+
+        zbuf[yi[closer], xi[closer]] = zz[closer]
+        shade[yi[closer], xi[closer]] = 1.0
+
+    # NO depth cue. Multiplying per-texel depth into the shading aliased into heavy speckle
+    # on thin card geometry (every card has a slightly different depth, so neighbouring
+    # pixels jumped between brightness levels). Flat lambert plus the silhouette is what the
+    # image model needs; the shading is guidance, not a beauty render.
+    hit = zbuf > -1e17
+    return shade, hit, px, py
+
+
+def dilate_mask(mask, passes):
+    """Grow a boolean mask by `passes` pixels, without wrapping at the border."""
+    out = mask.copy()
+    for _ in range(int(passes)):
+        grown = out.copy()
+        grown[1:, :] |= out[:-1, :]
+        grown[:-1, :] |= out[1:, :]
+        grown[:, 1:] |= out[:, :-1]
+        grown[:, :-1] |= out[:, 1:]
+        out = grown
+    return out
+
+
+def grow_shade(shade, keep):
+    """Give newly-dilated pixels a shade from their neighbours, so edges are not black."""
+    out = shade.copy()
+    have = (out > 0) & keep
+    for _ in range(2):
+        acc = np.zeros_like(out)
+        cnt = np.zeros_like(out)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            src = np.zeros_like(out)
+            h, w = out.shape
+            ys = slice(max(0, dy), h + min(0, dy))
+            yd = slice(max(0, -dy), h + min(0, -dy))
+            xs = slice(max(0, dx), w + min(0, dx))
+            xd = slice(max(0, -dx), w + min(0, -dx))
+            src[yd, xd] = out[ys, xs]
+            m = np.zeros_like(out)
+            m[yd, xd] = have[ys, xs].astype(np.float32)
+            acc += src * m
+            cnt += m
+        fill = (~have) & keep & (cnt > 0)
+        if not fill.any():
+            break
+        out[fill] = acc[fill] / cnt[fill]
+        have = have | fill
+    return out
+
+
+def main():
+    job_path = sys.argv[1]
+    with open(job_path, "r", encoding="utf-8-sig") as fh:
+        job = json.load(fh)
+
+    V, faces = load_obj(job["mesh"])
+    material = job["material"]
+    exclude = set(job.get("exclude_groups") or [])
+    out_path = job["out"]
+    size = int(job.get("size", SIZE))
+
+    # Only the assembled character. The exported OBJ carries an exploded duplicate of the
+    # body and a second fur card set ~200 units below, which rendered as a second creature
+    # under the first - so the sheet showed two of everything.
+    tris = [idx for mtl, grp, idx in faces
+            if mtl == material and grp not in exclude]
+    if not tris:
+        raise SystemExit("no faces for material %r (excluded %s)"
+                         % (material, sorted(exclude)))
+
+    # The fur set is made of thin CARDS, essentially edge-on to every view. Rasterising them
+    # literally leaves horizontal 1-pixel stripes: each card is a flat quad seen at ~0
+    # degrees, so its projected area is a sliver and adjacent cards do not touch. The sheet
+    # this produces is a SHAPE REFERENCE for an image model, not a beauty render, so closing
+    # those gaps is the point - a striped silhouette is unusable as a painting guide.
+    # 6 px at 640 wide merges neighbouring cards into one form without inventing new outline.
+    default_dilate = 6 if material.lower() == "fluff" else 2
+    dilate_px = int(job.get("dilate_px", default_dilate))
+
+    poses = job.get("poses") or [
+        {"name": "front", "rotation": [0, 0, 0]},
+        {"name": "left", "rotation": [0, 90, 0]},
+        {"name": "back", "rotation": [0, 180, 0]},
+    ]
+
+    # Frame on the same material's own geometry in the assembled model, with a margin.
+    used = np.unique(np.asarray(tris).ravel())
+    lo, hi = V[used].min(axis=0), V[used].max(axis=0)
+
+    panels = []
+    stats = {}
+    for pose in poses:
+        # Frame in the CAMERA's own plane for this rotation, so every pose is centred and
+        # fills the panel identically. Framing on world axes squashed the model into a strip.
+        R = rotation(pose["rotation"])
+        Pc = V @ R
+        lo2, hi2 = Pc[used].min(axis=0), Pc[used].max(axis=0)
+        centre2 = ((lo2 + hi2) / 2.0)
+        span2 = float(max(hi2[0] - lo2[0], hi2[1] - lo2[1])) * 1.20
+
+        shade, hit, _px, _py = render(
+            V, tris, None, pose["rotation"], size, span2,
+            (centre2[0], centre2[1], 0.0), float(hi2[2] - lo2[2]))
+
+        if dilate_px > 0:
+            hit = dilate_mask(hit, dilate_px)
+            # Shading must follow the dilated silhouette or the added band stays black.
+            for _ in range(dilate_px * 2):
+                shade = grow_shade(shade, hit)
+
+        rgb = np.repeat(np.clip(shade * 235.0, 0, 255)[..., None], 3, axis=2)
+        rgb[~hit] = np.array(job.get("background", [58, 58, 58]), dtype=np.float32)
+        panels.append(rgb.astype(np.uint8))
+        stats[pose["name"]] = {"painted_pct": round(100.0 * float(hit.mean()), 2)}
+
+    sheet = np.concatenate(panels, axis=1)
+    Image.fromarray(sheet, "RGB").save(out_path, "PNG")
+    print(json.dumps({
+        "out": out_path,
+        "set": material,
+        "panels": [p["name"] for p in poses],
+        "size": [int(sheet.shape[1]), int(sheet.shape[0])],
+        "stats": stats,
+        "tris": len(tris),
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()
