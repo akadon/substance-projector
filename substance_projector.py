@@ -1194,22 +1194,34 @@ def _build_set_map(set_name, map_path, python_exe):
         sp_export.export_mesh(str(mesh), sp_export.MeshExportOption.BaseMesh)
 
         views = []
-        for pose in LAYER_ORDER:
-            spec = session["poses"].get(pose)
-            if spec is None:
-                left = session["poses"]["view090"]
-                yaw = math.radians(LAYER_YAW[pose])
-                dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
-                                     for i in range(3)))
-                spec = {
-                    "position": [center[0] + dist * math.sin(yaw), center[1],
-                                 center[2] + dist * math.cos(yaw)],
-                    "rotation": LAYER_ROTATION[pose],
-                    "W_world": left["W_world"],
-                }
+        # Every captured pose, not just LAYER_ORDER. LAYER_ORDER lists the four level
+        # views, so the two pitched captures were made, aligned, and then never described
+        # to the sampler - the map honestly reported views=4 and the top of the tail stayed
+        # untextured no matter how many extra views were captured.
+        ordered_poses = list(LAYER_ORDER) + sorted(
+            p for p in CAPTURED_POSES if p not in LAYER_ORDER)
+        present_poses = [p for p in ordered_poses if session["poses"].get(p)]
+        for pose in present_poses:
+            spec = session["poses"][pose]
             views.append({"pose": pose, "span_world": spec["W_world"],
                           "camera": {"position": spec["position"],
                                      "rotation": spec["rotation"]}})
+
+        # Mirrored right view: no capture, so derive it from the left pose.
+        if "view270" not in present_poses and session["poses"].get("view090"):
+            left = session["poses"]["view090"]
+            yaw = math.radians(LAYER_YAW["view270"])
+            dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
+                                 for i in range(3)))
+            views.append({
+                "pose": "view270",
+                "span_world": left["W_world"],
+                "camera": {
+                    "position": [center[0] + dist * math.sin(yaw), center[1],
+                                 center[2] + dist * math.cos(yaw)],
+                    "rotation": LAYER_ROTATION["view270"],
+                },
+            })
 
         (target_groups, target_materials, exclude,
          occluders, occluder_materials, min_facing) = _bake_spec(set_name, _base_group())
