@@ -1310,39 +1310,52 @@ def _fast_apply_maps(sets):
     return results
 
 
+# Remembers which atlas hash each layer was last given, keyed by node uid.
+#
+# This exists because Painter offers no way to ASK a fill layer which image it uses: verified
+# against Adobe's shipped modules, FillLayerNode has no get_source (only generator and filter
+# nodes do), and there is no SourceEditorMixin. Resource.from_id() also does not exist.
+#
+# So the honest approach is to remember what WE wrote. That covers the case that matters -
+# iterating drop after drop in one session - and when the plugin has no record (a fresh launch,
+# or a layer the user created) it reports "unknown" and the caller re-imports, which is a
+# wasted import but never wrong pixels.
+_LAYER_ATLAS = {}
+
+
+def _atlas_hash(atlas_path):
+    """The content hash carried in an atlas filename, or None if it is not one of ours."""
+    stem = Path(atlas_path).stem
+    if not stem.startswith("atlas_"):
+        return None
+    tail = stem.rsplit("_", 1)[-1]
+    return tail if len(tail) == 12 else None
+
+
 def _layer_already_reads(node, atlas_path):
-    """True when this layer's BaseColor already comes from exactly this atlas file.
+    """True when we know this layer already points at this exact atlas.
 
-    Compares the content-hash suffix carried in the filename, which is enough to answer the
-    only question that matters here - "is re-importing pointless?" - without depending on
-    resource-introspection APIs that are not documented.
-
-    Any failure returns False, so the caller falls back to a normal import. Skipping this check
-    is safe; wrongly claiming a match would leave stale artwork on the model, so every path
-    that cannot prove equality reports "no".
+    Only ever True on a proven match: `node.uid()` must be a key we wrote ourselves and the
+    recorded hash must equal this atlas's. Anything else - unknown layer, renamed, fresh
+    process - returns False so the caller does the safe thing and re-imports.
     """
+    wanted = _atlas_hash(atlas_path)
+    if wanted is None:
+        return False
     try:
-        wanted = Path(atlas_path).stem.rsplit("_", 1)[-1]
-        if len(wanted) < 8:
-            return False
-        mtime_state = getattr(node, "_projector_atlas", None)
-        if mtime_state is not None:
-            return mtime_state == wanted
-        # No cached marker: ask Painter what the source is, if it can tell us.
-        report = node.get_source(sp_textureset.ChannelType.BaseColor)
-        ident = getattr(report, "identifier", None)
-        ident = ident() if callable(ident) else ident
-        if ident is None:
-            return False
-        res = sp_resource.Resource.from_id(ident)
-        gui = res.gui_name()
-        gui = gui() if callable(gui) else gui
-        if not isinstance(gui, str) or wanted not in gui:
-            return False
-        node._projector_atlas = wanted
-        return True
+        return _LAYER_ATLAS.get(int(node.uid())) == wanted
     except Exception:
         return False
+
+
+def _remember_layer_atlas(node, atlas_path):
+    digest = _atlas_hash(atlas_path)
+    if digest is None:
+        return
+    try:
+        _LAYER_ATLAS[int(node.uid())] = digest
+    except Exception:
+        traceback.print_exc()
 
 
 def _apply_atlases(atlases, tag="fast"):
@@ -1406,6 +1419,7 @@ def _apply_atlases(atlases, tag="fast"):
             try:
                 with sp_layerstack.ScopedModification("Projector %s %s" % (tag, set_name)):
                     existing.set_source(sp_textureset.ChannelType.BaseColor, ident)
+                _remember_layer_atlas(existing, atlas_path)
                 applied.append("%s/updated" % set_name)
                 continue
             except Exception:
@@ -1424,6 +1438,7 @@ def _apply_atlases(atlases, tag="fast"):
             params.uv_wrapping_mode = sp_layerstack.UVWrapMode.RepeatNone
             params.filtering_mode = sp_layerstack.FilteringMode.BilinearHQ
             fill.set_projection_parameters(params)
+        _remember_layer_atlas(fill, atlas_path)
         applied.append("%s/baked" % set_name)
     if applied:
         applied.append("lighting:%s" % lighting)
