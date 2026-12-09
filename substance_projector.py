@@ -1162,7 +1162,7 @@ def _bake_spec(set_name, base_group="Body"):
     #
     # Thin card sets: 0.03. A fur card IS edge-on by design, so a high floor would drop most of
     # it and lose far more than the smear costs.
-    is_card = set_name.lower() == "fluff"
+    is_card = _is_fluff(set_name)
     # Solid meshes: 0.35 (~70 degrees). Raised from 0.20 after looking at the exported atlas:
     # at 0.20 a triangle up to 78 degrees off-axis was still sampled, and its projection is
     # a sliver that stretches across many UV texels - the long smears covering most of the
@@ -1172,11 +1172,12 @@ def _bake_spec(set_name, base_group="Body"):
     # Thin card sets stay at 0.03: a fur card IS edge-on by design, so a high floor would
     # drop most of it and lose more than the smear costs.
     #
-    # 0.22, not the 0.35 tried briefly: with only four horizontal cameras, a 0.35 floor
-    # (~69.5 degrees) starves the compound-angled muzzle, brow, jaw and inner legs of direct
-    # samples, and those show as a smeared face. 0.22 (~77 degrees) keeps the fix for
-    # edge-on slivers without starving the head.
-    min_facing = 0.03 if is_card else 0.22
+    # 0.20 restored. 0.22 and 0.35 were both tried this session and both made the FACE worse:
+    # with only four horizontal cameras the muzzle underside, brow and inner forelegs are
+    # near-edge-on to every camera, so raising the floor starves them of any sample and the
+    # gap fill paints streaks across the snout. The real fix for those surfaces is more camera
+    # angles, not a higher threshold.
+    min_facing = 0.03 if is_card else 0.20
     # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
     material = _material_name(set_name)
 
@@ -1192,7 +1193,7 @@ def _bake_spec(set_name, base_group="Body"):
 
     if is_card:
         return (list(FUR_GROUPS), None, exclude, occluders, None, min_facing)
-    if set_name.lower() == "eyes":
+    if _is_eyes(set_name):
         return ([base_group], ["Eyes"], exclude, occluders, None, min_facing)
     return ([base_group], [material], exclude, occluders, None, min_facing)
 
@@ -1288,6 +1289,7 @@ def _build_set_map(set_name, map_path, python_exe):
             "occluder_groups": occluders,
             "occluder_materials": occluder_materials,
             "min_facing": min_facing,
+            # Fur cards are edge-on by design, so the sliver test would reject most of the set.
             "scene_center": center if is_body else None,
             "assert_zero_offset": True,
             "resolution": 2048,
@@ -1427,10 +1429,18 @@ def _fast_apply_maps(sets, aligned_dir=None):
     donors = {}
     if _transfer_enabled():
         body_like = [s for s in sets if not _is_fluff(s) and not _is_eyes(s)]
-        if body_like:
-            for s in sets:
-                if _is_fluff(s):
-                    donors[s] = body_like[0]
+        for s in sets:
+            if not _is_fluff(s):
+                continue
+            if body_like:
+                donors[s] = body_like[0]
+            else:
+                # Per-set artwork: the ruff has its OWN design and body skin is the wrong
+                # colour for it. Borrow from the set itself instead - the outer plumes carry
+                # the right colour and sit 1-3 cm in front of the hidden inner cards. Without
+                # this, ~63% of the cards' UVs fell back to a 2D UV guess across unrelated
+                # islands, which is the muddiness on the ruff.
+                donors[s] = s
     donor_cutoff = 12.0
 
     script = _worker("fast_apply.py")
@@ -2021,6 +2031,7 @@ def _render_set_sheet(set_name, size=None):
     out_dir = SESSION_DIR / "per_set"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_png = out_dir / ("shape_%s.png" % set_name.lower())
+    mask_png = out_dir / ("shape_%s_mask.png" % set_name.lower())
 
     job = {
         "mesh": str(mesh),
@@ -2028,6 +2039,10 @@ def _render_set_sheet(set_name, size=None):
         "exclude_groups": list(EXPLODED_GROUPS) + list(FUR_DUPLICATES),
         "size": int(size or 640),
         "out": str(out_png),
+        # Target-only silhouette, drawn without the ghost companions. Pair it with the shape
+        # sheet when generating artwork so pixels a model paints over the dim body ghost can
+        # be excluded from the bake.
+        "mask_out": str(mask_png),
     }
     job_path = out_dir / ("shape_%s.job.json" % set_name.lower())
     job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
@@ -2144,6 +2159,9 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
                 # one-panel drop" and only ever validated aligned_view000.png - so a full
                 # align with stale siblings reported a cache hit.
                 "panels": len(capture_poses),
+                # Target-only silhouette for this set, if a shape sheet was rendered for it.
+                "target_mask": str(SESSION_DIR / "per_set"
+                                   / ("shape_%s_mask.png" % tag)),
             }
             param_path = group_dir / "align_param.json"
             param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")

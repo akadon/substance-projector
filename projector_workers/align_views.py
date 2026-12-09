@@ -224,16 +224,19 @@ def artwork_box(rgb):
     dark navy sums to ~80, well clear of the 30 threshold, so it survives.
     """
     bg = flood_background(rgb)
-    # Background-like, measured from the image's own border rather than a fixed near-black
-    # cut. The prompt asks for a dark charcoal plate and the per-set renderer uses (58,58,58),
-    # whose sum is 174 - far above the old <30 test - so enclosed gaps between the legs, under
-    # the tail or inside a fur collar survived as "subject" and baked dark grey wedges onto
-    # inner limbs. Comparing against the border colour catches any plate, whatever its tone.
-    bg_colour = pp.border_background(rgb)
-    diff = np.abs(rgb.astype(np.int16) - bg_colour.astype(np.int16)).sum(axis=2)
-    near_bg = diff < 42
+    # Do NOT use the border colour as a background test HERE.
+    #
+    # This runs on the raw artwork, before any registration, so there is no reference
+    # silhouette to gate it. On a charcoal plate (#242424 or the renderer's #3A3A3A) every
+    # black cheetah spot, the nose, the paw pads and the tear stripes all match the plate
+    # colour, so they were classified as background - bleed_edges then overpainted them with
+    # the surrounding tan, and spots wider than the alpha dilation came out as holes. Dark
+    # markings have to survive this stage.
+    #
+    # Enclosed plate-coloured gaps are stripped later, in align_view, where the registered
+    # reference mask is available to say which pixels are outside the model.
     near_black = rgb.astype(np.int16).sum(axis=2) < 30
-    subject = ~bg & ~near_bg & ~near_black
+    subject = ~bg & ~near_black
 
     labels, blobs, (sh, sw) = pp._components(subject)
     if not blobs:
@@ -622,6 +625,52 @@ def align_view(art_rgb, session, pose, out_path):
     present = np.zeros((CANVAS, CANVAS), dtype=bool)
     paste_clipped(present, art_mask_w, px, py)
     alpha = dilate_mask(ref_mask, ALPHA_DILATE) & dilate_mask(present, ALPHA_DILATE)
+
+    # Strip PLATE-COLOURED pixels that fall OUTSIDE the model.
+    #
+    # This is where the "enclosed grey gap" problem is actually solvable: ref_mask now says
+    # which pixels belong to the model, so a pixel that both matches the plate colour and sits
+    # outside the registered silhouette is genuinely background - the gap between the legs,
+    # under the tail, inside a collar. Gating on ref_mask is what makes it safe: a cheetah spot
+    # inside the body also matches the plate colour but is INSIDE the mask, so it survives.
+    # Doing this test earlier, before registration, erased every dark marking.
+    # Target-only silhouette for this set, when one was rendered.
+    #
+    # The reference mask is the WHOLE model, but a per-set shape sheet draws the target over a
+    # faint body ghost. If an image model paints the ghost (it usually does), those pixels sit
+    # inside ref_mask and would bake onto the set - body colour landing on fur card tips.
+    # Intersecting with the target's own silhouette removes exactly those pixels.
+    target_mask = None
+    tm_path = session.get("_target_mask")
+    if tm_path and os.path.exists(tm_path):
+        try:
+            order = session.get("panel_order") or list(session["poses"])
+            idx = order.index(pose) if pose in order else 0
+            tm_full = np.asarray(Image.open(tm_path).convert("L"))
+            pw = tm_full.shape[1] // max(len(order), 1)
+            slab = tm_full[:, idx * pw:(idx + 1) * pw]
+            slab = np.asarray(Image.fromarray(slab).resize((CANVAS, CANVAS), Image.LANCZOS))
+            target_mask = slab > 127
+        except Exception:
+            target_mask = None
+
+    # The plate colour of what is actually on this canvas (corners are always padding).
+    rgb_canvas = canvas[:, :, :3]
+    corner = np.concatenate([
+        rgb_canvas[:4, :].reshape(-1, 3), rgb_canvas[-4:, :].reshape(-1, 3),
+        rgb_canvas[:, :4].reshape(-1, 3), rgb_canvas[:, -4:].reshape(-1, 3),
+    ])
+    plate = np.median(corner, axis=0)
+    canvas_diff = np.abs(rgb_canvas.astype(np.int16)
+                         - plate.astype(np.int16)).sum(axis=2)
+    plate_outside = (canvas_diff < 42) & ~ref_mask
+    if plate_outside.any():
+        alpha &= ~plate_outside
+
+    if target_mask is not None:
+        # Ghost-only pixels never survive, whatever the model drew there.
+        alpha &= dilate_mask(target_mask, ALPHA_DILATE + 2)
+
     canvas[:, :, 3] = np.where(alpha, 255, 0).astype(np.uint8)
 
     # Hard-off the outermost border so nothing clamps at the frame edge.
@@ -649,6 +698,10 @@ def main():
     session_path = param["session"]
     with open(session_path, "r", encoding="utf-8-sig") as fh:
         session = json.load(fh)
+    # Hand the target-only silhouette through to align_view without mutating the session file
+    # on disk. Private key: it is per-run, not part of the captured session.
+    if param.get("target_mask"):
+        session["_target_mask"] = param["target_mask"]
 
     out_dir = param["out_dir"]
     os.makedirs(out_dir, exist_ok=True)

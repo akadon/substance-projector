@@ -35,8 +35,8 @@ def sha256_file(path, chunk=1 << 20):
     return h.hexdigest()
 
 
-def key_for(sheets, session_path, poses, single_pose=None):
-    """Stable key for one (sheet set, references, pose set, single-pose mode) combination.
+def key_for(sheets, session_path, poses, single_pose=None, panels=None):
+    """Stable key for one (sheet set, references, pose set, single-pose, panel count).
 
     `sheets` is a tuple, not one path: align_views accepts a one-image drop (treated as all
     views), a three-image drop, and a single-pose override. Keying on only the first sheet
@@ -45,6 +45,10 @@ def key_for(sheets, session_path, poses, single_pose=None):
 
     `single_pose` is part of the key for the same reason: the same sheet aligned as all four
     views produces different PNGs than the same sheet aligned into one pose only.
+
+    `panels` is part of it too. The same sheet can legitimately be split into 1, 2 or 3
+    panels depending on what the caller asks for, and those produce completely different
+    aligned images - without it a 1-panel manifest and a 3-panel manifest collide.
     """
     h = hashlib.sha256()
     for sheet in sheets:
@@ -56,6 +60,7 @@ def key_for(sheets, session_path, poses, single_pose=None):
         pass
     h.update(("poses:" + ",".join(poses)).encode("ascii"))
     h.update(("single:" + str(single_pose)).encode("ascii"))
+    h.update(("panels:" + str(panels)).encode("ascii"))
     for p in poses:
         ref = os.path.join(os.path.dirname(session_path), "mask_%s.png" % p)
         h.update(p.encode("ascii"))
@@ -85,7 +90,7 @@ def main():
     poses = ("view000", "view090", "view180", "view270")
 
     os.makedirs(CACHE, exist_ok=True)
-    key = key_for(tuple(sheets), session_path, poses, single_pose)
+    key = key_for(tuple(sheets), session_path, poses, single_pose, panels)
     manifest = os.path.join(CACHE, "%s.json" % key)
 
     def cached_ok():

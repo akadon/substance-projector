@@ -531,7 +531,25 @@ def apply_batch(pairs, view_paths, dilate=8, donor_of=None, donor_cutoff=0.0):
         atlas, filled, res = _render_map(map_path, prepared)
         donor_name = donor_of(set_name) if donor_of is not None else None
         transferred = (0, 0)
-        if donor_name and donor_name in baked:
+        if donor_name == set_name:
+            # SELF-transfer: borrow from this set's own SEEN texels.
+            #
+            # This is the right fallback when no other set is a suitable donor. The Fluff set
+            # is thin cards, most of them edge-on to every camera, so ~63% of its UVs never
+            # get a direct sample. Its own outer plumes sit 1-3 cm in front of the hidden
+            # inner cards and carry exactly the right colour, so borrowing across 3D space
+            # from them beats both guessing from unrelated 2D UV islands and borrowing body
+            # skin from a different set.
+            #
+            # `donor_name in baked` can never match here: baked[set_name] is only written
+            # after this block, so self-donation has to be handled explicitly.
+            own = texel_positions(map_path, res)
+            if own is not None:
+                # Snapshot first: the donor must describe what was SEEN, not the filled result.
+                transferred = transfer_unseen_from(
+                    map_path, atlas.copy(), filled.copy(),
+                    atlas, filled, own, donor_cutoff)
+        elif donor_name and donor_name in baked:
             donor_map, donor_atlas, donor_filled = baked[donor_name]
             own = texel_positions(map_path, res)
             if own is not None:

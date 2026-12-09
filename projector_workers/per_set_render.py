@@ -274,6 +274,7 @@ def main():
 
     panels = []
     stats = {}
+    target_only = []
     for pose in poses:
         # Frame in the CAMERA's own plane for this rotation, so every pose is centred and
         # fills the panel identically. Framing on world axes squashed the model into a strip.
@@ -300,6 +301,7 @@ def main():
 
         if g_shade is None:
             shade, hit = t_shade, t_hit
+            t_front = t_hit
         else:
             # Target wins only where it is actually in FRONT of the ghost. Compositing on the
             # mask alone put the front of the ruff onto the back view, and wrote eye-socket
@@ -322,10 +324,21 @@ def main():
         rgb = np.repeat(np.clip(shade * 235.0, 0, 255)[..., None], 3, axis=2)
         rgb[~hit] = np.array(job.get("background", [58, 58, 58]), dtype=np.float32)
         panels.append(rgb.astype(np.uint8))
+        # Target-only silhouette, as a separate panel sheet. align_views intersects the
+        # final alpha with this so ghost-mannequin pixels can never bake onto fur card tips:
+        # the whole-dog reference mask is far larger than the ruff, so an alpha clipped only
+        # by ref_mask would accept whatever Gemini painted over the dim ghost body.
+        target_only.append((t_front if g_shade is not None else t_hit))
         stats[pose["name"]] = {"painted_pct": round(100.0 * float(hit.mean()), 2)}
 
     sheet = np.concatenate(panels, axis=1)
     Image.fromarray(sheet, "RGB").save(out_path, "PNG")
+
+    # Save the target-only mask beside the sheet when there is a ghost to exclude.
+    mask_path = job.get("mask_out")
+    if mask_path and target_only:
+        masks = [np.where(m, 255, 0).astype(np.uint8) for m in target_only]
+        Image.fromarray(np.concatenate(masks, axis=1), "L").save(mask_path, "PNG")
     print(json.dumps({
         "out": out_path,
         "set": material,
