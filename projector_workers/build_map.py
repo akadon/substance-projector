@@ -42,10 +42,14 @@ OUT_DIR = os.environ.get(
 FACE_ON = 0.35
 
 # Steepness of the visibility ramp above the per-set grazing floor. The weight a camera gets
-# for a texel is ((facing - min_facing) / (1 - min_facing)) ** ANGLE_POWER, so higher values
-# hand a texel more decisively to the camera that saw it most head-on. 2.0 keeps a genuinely
-# frontal view dominant without making the handover between two views abrupt - which is what a
-# step function (the old behaviour) did, and what showed up as seam banding.
+# for a texel is ((facing - min_facing) / (1 - min_facing)) ** POWER, so higher values hand a
+# texel more decisively to the camera that saw it most head-on.
+#
+# This is only the DEFAULT. The per-job value was previously ignored: the weighting loop read
+# this module constant directly instead of POWER, so every job ran at 2.0 no matter what the
+# plugin asked for. That soft blend is what let side-view artwork creep across the muzzle and
+# nose bridge - a 2.0 ramp still gives a grazing camera ~40% of a 45-degree neighbour's weight,
+# so the profile drawing bled into the frontal face.
 ANGLE_POWER = 2.0
 
 # World positions are stored as integers at this many units per step. For nearest-surface
@@ -244,7 +248,7 @@ def build(job, out_path):
                 continue
             span = max(1.0 - MIN_FACING, 1e-6)
             ramp = (facing - MIN_FACING) / span           # 0 at the floor, 1 head-on
-            weight_val = float(ramp ** ANGLE_POWER)
+            weight_val = float(ramp ** POWER)
             ux, uy = uvp[i, :, 0], uvp[i, :, 1]
             mnx = int(max(0, math.floor(ux.min())))
             mxx = int(min(RES - 1, math.ceil(ux.max())))
@@ -316,6 +320,7 @@ def build(job, out_path):
         # int16 because a model in millimetre-ish units would overflow int16 at 100x.
         pos=np.round(pos_s[last] * POS_SCALE).astype(np.int32),
         pos_scale=np.float32(POS_SCALE),
+        poses=np.array([str(v["pose"]) for v in job["views"]]),
         resolution=np.int32(RES), views=np.int32(len(job["views"])))
     return int(last.sum())
 

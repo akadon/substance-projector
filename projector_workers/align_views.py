@@ -733,7 +733,16 @@ def align_view(art_rgb, session, pose, out_path):
 
     if target_mask is not None:
         # Ghost-only pixels never survive, whatever the model drew there.
-        alpha &= dilate_mask(target_mask, ALPHA_DILATE + 2)
+        # Erode into the target's interior first and bleed that colour back out across the
+        # rim, so soft boundary pixels where the generator blended the painted ghost body
+        # into the target (e.g. orange body fur next to white ruff plumes) cannot survive
+        # inside the dilated alpha.
+        core = present & erode_mask(target_mask, 3)
+        if core.any():
+            bled_target, _ = bleed_edges(canvas[:, :, :3], core, radius=32)
+            ring = ~core & dilate_mask(target_mask, ALPHA_DILATE + 4)
+            canvas[:, :, :3] = np.where(ring[..., None], bled_target, canvas[:, :, :3])
+        alpha &= dilate_mask(target_mask, ALPHA_DILATE)
 
     canvas[:, :, 3] = np.where(alpha, 255, 0).astype(np.uint8)
 

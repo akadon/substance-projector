@@ -14,8 +14,10 @@ Views must be given in the same order the map was built with (LAYER_ORDER).
 """
 
 import json
+import os
 import sys
 import time
+import traceback
 
 import numpy as np
 from PIL import Image
@@ -451,7 +453,12 @@ def _finish(atlas, filled, RES, out_path, dilate):
     Image.fromarray(np.clip(grid, 0, 255).astype(np.uint8), "RGB").save(out_path)
 
 
-def _render_map(map_path, prepared):
+def _pose_from_path(path):
+    stem = os.path.splitext(os.path.basename(str(path)))[0]
+    return stem[len("aligned_"):] if stem.startswith("aligned_") else None
+
+
+def _render_map(map_path, prepared, view_paths=None):
     """Gather each texel's colour from the view that won it. Returns (atlas, filled, RES)."""
     m = np.load(map_path)
     texel = m["texel"]
@@ -460,15 +467,28 @@ def _render_map(map_path, prepared):
     v = m["v"]
     RES = int(m["resolution"])
     nviews = int(m["views"])
+    map_poses = [str(p) for p in m["poses"]] if "poses" in m else None
+
+    by_pose = {}
+    if view_paths and len(view_paths) == len(prepared):
+        for path, item in zip(view_paths, prepared):
+            pose = _pose_from_path(path)
+            if pose:
+                by_pose[pose] = item
 
     atlas = np.zeros((RES * RES, 3), dtype=np.float32)
     filled = np.zeros(RES * RES, dtype=bool)
 
-    for vi in range(min(nviews, len(prepared))):
+    for vi in range(nviews):
         sel = view == vi
         if not sel.any():
             continue
-        rgb, alpha = prepared[vi]
+        if map_poses and vi < len(map_poses) and map_poses[vi] in by_pose:
+            rgb, alpha = by_pose[map_poses[vi]]
+        elif vi < len(prepared):
+            rgb, alpha = prepared[vi]
+        else:
+            continue
         h, w = rgb.shape[:2]
         xi = np.clip((u[sel] * w).astype(np.int64), 0, w - 1)
         yi = np.clip((v[sel] * h).astype(np.int64), 0, h - 1)
@@ -490,9 +510,9 @@ def _finish_map(atlas, filled, RES, out_path, dilate):
     }
 
 
-def apply_map_prepared(map_path, out_path, prepared, dilate=8):
+def apply_map_prepared(map_path, out_path, prepared, dilate=8, view_paths=None):
     t0 = time.time()
-    atlas, filled, RES = _render_map(map_path, prepared)
+    atlas, filled, RES = _render_map(map_path, prepared, view_paths=view_paths)
     _finish(atlas, filled, RES, out_path, dilate)
     return {
         "seconds": round(time.time() - t0, 2),
@@ -503,7 +523,7 @@ def apply_map_prepared(map_path, out_path, prepared, dilate=8):
 
 def apply_map(map_path, out_path, view_paths, dilate=8):
     prepared = load_and_prepare(view_paths)
-    return apply_map_prepared(map_path, out_path, prepared, dilate)
+    return apply_map_prepared(map_path, out_path, prepared, dilate, view_paths=view_paths)
 
 
 def apply_batch(pairs, view_paths, dilate=8, donor_of=None, donor_cutoff=0.0):
@@ -528,7 +548,7 @@ def apply_batch(pairs, view_paths, dilate=8, donor_of=None, donor_cutoff=0.0):
         ordered.sort(key=lambda p: 0 if donor_of(p[2]) is None else 1)
 
     for map_path, out_path, set_name in ordered:
-        atlas, filled, res = _render_map(map_path, prepared)
+        atlas, filled, res = _render_map(map_path, prepared, view_paths=view_paths)
         donor_name = donor_of(set_name) if donor_of is not None else None
         transferred = (0, 0)
         if donor_name == set_name:

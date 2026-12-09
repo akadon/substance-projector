@@ -1059,7 +1059,7 @@ def _worker(name):
 MAP_CACHE = WORK_DIR / "cache"
 
 
-MAP_VERSION = "v7"
+MAP_VERSION = "v8"
 
 
 def _set_map_path(set_name):
@@ -1255,28 +1255,32 @@ def _build_set_map(set_name, map_path, python_exe):
         ordered_poses = list(LAYER_ORDER)
         if include_pitched:
             ordered_poses += sorted(p for p in CAPTURED_POSES if p not in LAYER_ORDER)
-        present_poses = [p for p in ordered_poses if session["poses"].get(p)]
-        for pose in present_poses:
-            spec = session["poses"][pose]
-            views.append({"pose": pose, "span_world": spec["W_world"],
-                          "camera": {"position": spec["position"],
-                                     "rotation": spec["rotation"]}})
 
-        # Mirrored right view: no capture, so derive it from the left pose.
-        if "view270" not in present_poses and session["poses"].get("view090"):
-            left = session["poses"]["view090"]
-            yaw = math.radians(LAYER_YAW["view270"])
-            dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
-                                 for i in range(3)))
-            views.append({
-                "pose": "view270",
-                "span_world": left["W_world"],
-                "camera": {
-                    "position": [center[0] + dist * math.sin(yaw), center[1],
-                                 center[2] + dist * math.cos(yaw)],
-                    "rotation": LAYER_ROTATION["view270"],
-                },
-            })
+        # Keep the exact order `_fast_apply_maps` feeds `fast_apply.py` (LAYER_ORDER first,
+        # starting with view270). Appending view270 at the end shifted every view index by 1:
+        # left got right, back got left, front got back, and right got front.
+        for pose in ordered_poses:
+            if pose == "view270" and not session["poses"].get("view270"):
+                left = session["poses"].get("view090")
+                if not left:
+                    continue
+                yaw = math.radians(LAYER_YAW["view270"])
+                dist = math.sqrt(sum((left["position"][i] - center[i]) ** 2
+                                     for i in range(3)))
+                views.append({
+                    "pose": "view270",
+                    "span_world": left["W_world"],
+                    "camera": {
+                        "position": [center[0] + dist * math.sin(yaw), center[1],
+                                     center[2] + dist * math.cos(yaw)],
+                        "rotation": LAYER_ROTATION["view270"],
+                    },
+                })
+            elif session["poses"].get(pose):
+                spec = session["poses"][pose]
+                views.append({"pose": pose, "span_world": spec["W_world"],
+                              "camera": {"position": spec["position"],
+                                         "rotation": spec["rotation"]}})
 
         (target_groups, target_materials, exclude,
          occluders, occluder_materials, min_facing) = _bake_spec(set_name, _base_group())
