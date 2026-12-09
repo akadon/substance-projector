@@ -116,8 +116,15 @@ def render(V, tris, fog, rot_deg, size, span, centre, depth_range):
             continue
 
         zz = w0[inside] * z[0] + w1[inside] * z[1] + w2[inside] * z[2]
-        yi = (y0 + (inside.nonzero()[0] // (x1 - x0))).astype(np.int64)
-        xi = (x0 + (inside.nonzero()[0] % (x1 - x0))).astype(np.int64)
+        # `inside` is 2D (rows, cols). nonzero() therefore returns a TUPLE of row and column
+        # indices. The previous code took [0] - the rows - and treated it as a flat pixel
+        # index: rows // width is 0 for every row of a wider-than-tall triangle, so each
+        # triangle collapsed onto a single 1-px line at its top edge. That is exactly the
+        # horizontal ribcage striping in the shape sheets, and fan-triangulating the quads
+        # could never fix it because the triangles were being drawn to the wrong pixels.
+        ry, rx = inside.nonzero()
+        yi = (y0 + ry).astype(np.int64)
+        xi = (x0 + rx).astype(np.int64)
         closer = zz > zbuf[yi, xi]
         if not closer.any():
             continue
@@ -142,7 +149,10 @@ def render(V, tris, fog, rot_deg, size, span, centre, depth_range):
     # pixels jumped between brightness levels). Flat lambert plus the silhouette is what the
     # image model needs; the shading is guidance, not a beauty render.
     hit = zbuf > -1e17
-    return shade, hit, px, py
+    # zbuf is returned so the caller can depth-composite a second pass against this one. Two
+    # independent renders composited by mask alone paint the ghost through the target: the
+    # front of a ruff appeared on the BACK view because nothing compared depths.
+    return shade, hit, zbuf
 
 
 def dilate_mask(mask, passes):
@@ -241,6 +251,27 @@ def main():
     used = np.unique(np.asarray(tris).ravel())
     lo, hi = V[used].min(axis=0), V[used].max(axis=0)
 
+    # ONE shared scale for every panel.
+    #
+    # Framing each pose independently gave the side view a much larger span than
+    # front/back (the dog is long), so the middle panel was drawn ~30% smaller than its
+    # neighbours. An image model painting a 3-panel sheet then produced three different
+    # creature sizes, and the projection was inconsistent between views. The span is taken
+    # across ALL poses so every panel shares one pixel-per-unit scale; each pose keeps its own
+    # centre so the subject stays centred.
+    frame_used = used if not ghost_tris else np.unique(
+        np.concatenate([np.asarray(used), np.asarray(ghost_tris).ravel()]))
+    pose_frames = {}
+    shared_span = 0.0
+    for pose in poses:
+        R = rotation(pose["rotation"])
+        Pc = V @ R
+        lo2, hi2 = Pc[frame_used].min(axis=0), Pc[frame_used].max(axis=0)
+        pose_frames[pose["name"]] = (lo2, hi2)
+        shared_span = max(shared_span,
+                          float(hi2[0] - lo2[0]), float(hi2[1] - lo2[1]))
+    shared_span = max(shared_span * 1.20, 1e-6)
+
     panels = []
     stats = {}
     for pose in poses:
@@ -250,35 +281,33 @@ def main():
         # The frame uses the TARGET plus its companions, not the target alone: framing a ruff
         # to itself zoomed it up until it looked like a whole creature, which is what made a
         # generated "fur shawl" plausible. The companion bounds keep the real scale.
-        frame_used = used if not ghost_tris else np.unique(
-            np.concatenate([np.asarray(used), np.asarray(ghost_tris).ravel()]))
-        R = rotation(pose["rotation"])
-        Pc = V @ R
-        lo2, hi2 = Pc[frame_used].min(axis=0), Pc[frame_used].max(axis=0)
+        lo2, hi2 = pose_frames[pose["name"]]
         centre2 = ((lo2 + hi2) / 2.0)
-        span2 = float(max(hi2[0] - lo2[0], hi2[1] - lo2[1])) * 1.20
+        span2 = shared_span
         depth_span = float(hi2[2] - lo2[2])
 
-        # Ghost pass first (behind), then the target on top.
-        shade = None
-        hit = None
+        # Ghost pass first, then the target, DEPTH-TESTED against it.
+        g_shade = g_hit = g_zbuf = None
         if ghost_tris:
-            g_shade, g_hit, _gx, _gy = render(
+            g_shade, g_hit, g_zbuf = render(
                 V, ghost_tris, None, pose["rotation"], size, span2,
                 (centre2[0], centre2[1], 0.0), depth_span)
-            shade = np.where(g_hit, g_shade * ghost_shade, 0.0).astype(np.float32)
-            hit = g_hit.copy()
+            g_shade = (g_shade * ghost_shade).astype(np.float32)
 
-        t_shade, t_hit, _px, _py = render(
+        t_shade, t_hit, t_zbuf = render(
             V, tris, None, pose["rotation"], size, span2,
             (centre2[0], centre2[1], 0.0), depth_span)
 
-        if shade is None:
+        if g_shade is None:
             shade, hit = t_shade, t_hit
         else:
-            # Target wins wherever it covers, including over the ghost.
-            shade = np.where(t_hit, t_shade, shade)
-            hit = hit | t_hit
+            # Target wins only where it is actually in FRONT of the ghost. Compositing on the
+            # mask alone put the front of the ruff onto the back view, and wrote eye-socket
+            # walls over the eyeballs, because a second render knows nothing about the first.
+            # Larger camera-space Z is nearer.
+            t_front = t_hit & (~g_hit | (t_zbuf >= g_zbuf - 1e-3))
+            shade = np.where(t_front, t_shade, g_shade).astype(np.float32)
+            hit = t_hit | g_hit
 
         if dilate_px > 0:
             before = hit.copy()

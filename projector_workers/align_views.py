@@ -224,8 +224,16 @@ def artwork_box(rgb):
     dark navy sums to ~80, well clear of the 30 threshold, so it survives.
     """
     bg = flood_background(rgb)
+    # Background-like, measured from the image's own border rather than a fixed near-black
+    # cut. The prompt asks for a dark charcoal plate and the per-set renderer uses (58,58,58),
+    # whose sum is 174 - far above the old <30 test - so enclosed gaps between the legs, under
+    # the tail or inside a fur collar survived as "subject" and baked dark grey wedges onto
+    # inner limbs. Comparing against the border colour catches any plate, whatever its tone.
+    bg_colour = pp.border_background(rgb)
+    diff = np.abs(rgb.astype(np.int16) - bg_colour.astype(np.int16)).sum(axis=2)
+    near_bg = diff < 42
     near_black = rgb.astype(np.int16).sum(axis=2) < 30
-    subject = ~bg & ~near_black
+    subject = ~bg & ~near_bg & ~near_black
 
     labels, blobs, (sh, sw) = pp._components(subject)
     if not blobs:

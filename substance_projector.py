@@ -2114,6 +2114,15 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
     for set_name in chosen:
         groups.setdefault(per_set_sheets.get(set_name, sheet), []).append(set_name)
 
+    # How many panels this session's sheet actually has, so a 3-view capture is not aligned
+    # against a 5-pose assumption.
+    try:
+        _sess = json.loads((SESSION_DIR / "session.json").read_text(encoding="utf-8"))
+        capture_poses = list(_sess.get("panel_order") or _sess.get("poses") or LAYER_ORDER)
+    except Exception:
+        traceback.print_exc()
+        capture_poses = list(LAYER_ORDER)
+
     # Tell the bake spec whether each set has its own artwork. It changes occlusion: a
     # fur-less body sheet must not be occluded by the fur cards, or the neck and chest get
     # no samples. Restored in the finally so a failed apply cannot leave it stuck on.
@@ -2130,7 +2139,11 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
                 "session": str(SESSION_DIR / "session.json"),
                 "out_dir": str(group_dir),
                 "dropped": [str(group_sheet)],
-                "single_pose": POSE_BY_ANGLE[0],
+                # Tell the aligner how many panels to expect. `single_pose` used to be passed
+                # here as a mere fallback name, but align_cache read it as "this really is a
+                # one-panel drop" and only ever validated aligned_view000.png - so a full
+                # align with stale siblings reported a cache hit.
+                "panels": len(capture_poses),
             }
             param_path = group_dir / "align_param.json"
             param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")

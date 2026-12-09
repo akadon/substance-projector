@@ -44,8 +44,13 @@ def read_obj(path):
                 pairs = []
                 for token in line.split()[1:]:
                     parts = token.split("/")
-                    vi = int(parts[0]) - 1
-                    ti = int(parts[1]) - 1 if len(parts) > 1 and parts[1] else -1
+                    i = int(parts[0])
+                    # OBJ allows negative (relative) indices; -1 is the most recent vertex.
+                    vi = i - 1 if i > 0 else len(verts) + i
+                    ti = -1
+                    if len(parts) > 1 and parts[1]:
+                        t = int(parts[1])
+                        ti = t - 1 if t > 0 else len(uvs) + t
                     pairs.append((vi, ti))
                 if len(pairs) >= 3:
                     faces.append((mtl, pairs))
@@ -119,7 +124,10 @@ def islands(verts, uvs, faces, material):
     # sharing a centre are one eye and the ramp must use the LARGEST radius.
     TOL = 0.03
     merged = []
-    for isl in raw:
+    # Largest first, so the OUTER boundary ring anchors each cluster's centre and radius.
+    # Iterating in file order let a tiny inner ring (r=0.048) anchor a cluster whose outer
+    # ring is r=0.244, producing a pupil-sized eye in the middle of the real island.
+    for isl in sorted(raw, key=lambda i: i["size"][0] * i["size"][1], reverse=True):
         for m in merged:
             if (abs(isl["centre"][0] - m["centre"][0]) < TOL
                     and abs(isl["centre"][1] - m["centre"][1]) < TOL):

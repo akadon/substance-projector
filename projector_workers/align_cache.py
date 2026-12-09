@@ -80,6 +80,8 @@ def main():
     session_path = param["session"]
     out_dir = param["out_dir"]
     single_pose = param.get("single_pose")
+    # Number of panels the caller expects in the sheet; None means "infer".
+    panels = param.get("panels")
     poses = ("view000", "view090", "view180", "view270")
 
     os.makedirs(CACHE, exist_ok=True)
@@ -99,7 +101,13 @@ def main():
         # only one PNG (a single-pose align, or a crash after the first write) records a
         # manifest that a later full align would accept as a hit, leaving views stale from a
         # previous session.
-        expected = (["aligned_%s.png" % single_pose] if single_pose
+        #
+        # `single_pose` is only authoritative when the caller says the sheet really is one
+        # panel. The plugin used to pass single_pose on EVERY apply as a fallback pose name,
+        # which made this expect only aligned_view000.png - so a full align whose other three
+        # views were stale or missing still reported a cache hit.
+        one_panel = (panels == 1) or (bool(single_pose) and panels is None)
+        expected = (["aligned_%s.png" % (single_pose or poses[0])] if one_panel
                     else ["aligned_%s.png" % p for p in poses])
         for name in expected:
             if name not in files:
