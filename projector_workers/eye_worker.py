@@ -53,31 +53,93 @@ def read_obj(path):
 
 
 def islands(verts, uvs, faces, material):
-    """Per-side UV bounding disks for the eye faces."""
-    sides = {"right": [], "left": []}
+    """One entry per UV connected component of the eye faces.
+
+    The eye set is NOT two islands. Each eyeball is a sphere unwrap that lands on TWO UV
+    disks, so there are four in total. Grouping only by 3D X collapsed each pair into one
+    bounding box that spanned the empty UV space between them - producing two giant circles
+    centred on nothing, overlapping across the whole atlas instead of an iris in each disk.
+
+    Union-find on shared `vt` indices gives the real components. Each component is then sized
+    from its own extent, so the pupil lands in the middle of each disk.
+    """
+    comp_faces = []
     for mtl, pairs in faces:
         if mtl != material:
             continue
-        xs = [verts[vi, 0] for vi, _ti in pairs if 0 <= vi < len(verts)]
-        if not xs:
-            continue
-        side = "right" if (sum(xs) / len(xs)) > 0.0 else "left"
-        for _vi, ti in pairs:
-            if 0 <= ti < len(uvs):
-                sides[side].append(uvs[ti])
+        tis = [ti for _vi, ti in pairs if 0 <= ti < len(uvs)]
+        if len(tis) >= 3:
+            comp_faces.append(tis)
+    if not comp_faces:
+        return {}
+
+    parent = {}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for tis in comp_faces:
+        for ti in tis:
+            parent.setdefault(ti, ti)
+        for ti in tis[1:]:
+            union(tis[0], ti)
+
+    groups = {}
+    for tis in comp_faces:
+        root = find(tis[0])
+        bucket = groups.setdefault(root, {"ti": set()})
+        bucket["ti"].update(tis)
 
     out = {}
-    for side, pts in sides.items():
-        if not pts:
+    raw = []
+    for idx, (root, bucket) in enumerate(sorted(groups.items())):
+        tis = sorted(bucket["ti"])
+        pts = np.asarray([uvs[ti] for ti in tis])
+        if not len(pts):
             continue
-        a = np.asarray(pts)
-        u0, u1 = float(a[:, 0].min()), float(a[:, 0].max())
-        v0, v1 = float(a[:, 1].min()), float(a[:, 1].max())
-        out[side] = {
-            "centre": ((u0 + u1) / 2.0, (v0 + v1) / 2.0),
-            "size": (u1 - u0, v1 - v0),
-            "bbox": (u0, v0, u1, v1),
-            "points": int(len(a)),
+        raw.append({
+            "centre": (float((pts[:, 0].min() + pts[:, 0].max()) / 2.0),
+                       float((pts[:, 1].min() + pts[:, 1].max()) / 2.0)),
+            "size": (float(pts[:, 0].max() - pts[:, 0].min()),
+                     float(pts[:, 1].max() - pts[:, 1].min())),
+            "points": int(len(pts)),
+        })
+
+    # Merge NESTED islands. One eyeball is a sphere unwrap that lands as several concentric
+    # UV rings - measured here as radii 0.244 / 0.139 / 0.048 around the SAME centre. Painting
+    # each ring with its own radial ramp would nest three irises inside one another, so rings
+    # sharing a centre are one eye and the ramp must use the LARGEST radius.
+    TOL = 0.03
+    merged = []
+    for isl in raw:
+        for m in merged:
+            if (abs(isl["centre"][0] - m["centre"][0]) < TOL
+                    and abs(isl["centre"][1] - m["centre"][1]) < TOL):
+                m["size"] = (max(m["size"][0], isl["size"][0]),
+                             max(m["size"][1], isl["size"][1]))
+                m["points"] += isl["points"]
+                break
+        else:
+            merged.append(dict(isl))
+
+    for idx, isl in enumerate(merged):
+        cx, cy = isl["centre"]
+        sw, sh = isl["size"]
+        # Label by position so logs are readable; the key only has to be unique.
+        side = "right" if cx > 0.5 else "left"
+        out["%s_%d" % (side, idx)] = {
+            "centre": (cx, cy),
+            "size": (sw, sh),
+            "bbox": (cx - sw / 2.0, cy - sh / 2.0, cx + sw / 2.0, cy + sh / 2.0),
+            "points": isl["points"],
         }
     return out
 

@@ -231,8 +231,19 @@ def artwork_box(rgb):
     if not blobs:
         return subject, [0, 0, rgb.shape[1], rgb.shape[0]]
 
-    main = max(blobs, key=lambda b: b["area"])
-    keep = np.repeat(np.repeat(labels == main["id"], pp.DOWNSAMPLE, axis=0),
+    # Keep EVERY substantial blob, not just the largest. `max(blobs)` deleted legitimately
+    # disconnected parts of a set: the Fluff sheet is a ruff PLUS separate ankle tufts and a
+    # tail/hip cluster, so keeping only the biggest island threw away most of the artwork and
+    # the projection had nothing to paint those surfaces with.
+    #
+    # The floor is relative to the largest blob (so a genuinely small set still works) with an
+    # absolute speck floor, which drops antialiasing noise without dropping real pieces.
+    biggest = max(b["area"] for b in blobs)
+    min_area = max(16, int(biggest * 0.02))
+    keep_ids = {b["id"] for b in blobs if b["area"] >= min_area}
+
+    mask = np.isin(labels, list(keep_ids))
+    keep = np.repeat(np.repeat(mask, pp.DOWNSAMPLE, axis=0),
                      pp.DOWNSAMPLE, axis=1)
     kept = np.zeros_like(subject)
     kept[: keep.shape[0], : keep.shape[1]] = keep & subject[: keep.shape[0], : keep.shape[1]]

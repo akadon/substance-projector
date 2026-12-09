@@ -704,6 +704,12 @@ def _bulk_sets(set_names):
     return [n for n in set_names if not _is_fluff(n)]
 
 
+# True while mcp_apply is projecting per-set artwork. The bake spec needs it: when each set
+# has its own fur-less or ruff-only sheet, the OTHER set's geometry must not occlude it, or
+# surfaces hidden behind that geometry get no samples at all.
+_PER_SET_MODE = {"on": False}
+
+
 def _session_for(aligned_dir):
     """The session file that describes `aligned_dir`.
 
@@ -1091,6 +1097,8 @@ def _set_map_path(set_name):
                 p for p in sorted(session.get("poses", {}))
                 if p in LAYER_ORDER
                 or bool(_load_config().get("pitched_views", False))))
+            # Occlusion differs in per-set mode, so the map must be rebuilt when it changes.
+            parts.append("perset:%d" % (1 if _PER_SET_MODE.get("on") else 0))
             for pose in sorted(session.get("poses", {})):
                 parts.append("%s:%.3f" % (pose, float(session["poses"][pose]["W_world"])))
             fingerprint = hashlib.sha256(
@@ -1163,18 +1171,24 @@ def _bake_spec(set_name, base_group="Body"):
     #
     # Thin card sets stay at 0.03: a fur card IS edge-on by design, so a high floor would
     # drop most of it and lose more than the smear costs.
-    min_facing = 0.03 if is_card else 0.35
+    #
+    # 0.22, not the 0.35 tried briefly: with only four horizontal cameras, a 0.35 floor
+    # (~69.5 degrees) starves the compound-angled muzzle, brow, jaw and inner legs of direct
+    # samples, and those show as a smeared face. 0.22 (~77 degrees) keeps the fix for
+    # edge-on slivers without starving the head.
+    min_facing = 0.03 if is_card else 0.22
     # The OBJ usemtl name, not the user-visible set name - they differ after a rename.
     material = _material_name(set_name)
 
-    # Everything that belongs to the character: the body group plus every fur group. Both
-    # are passed as occluders for EVERY set, so the z-buffer describes the real model and no
-    # set can be sampled through another.
-    #
-    # The dedupe compares against the fur groups only. `base_group` arrives as the OBJ group
-    # name ("Body_Body"), while FUR_GROUPS holds group names like "Cube.001" - filtering the
-    # fur list by base_group is what silently left the body bake with no fur occluder at all.
-    occluders = [base_group] + [g for g in FUR_GROUPS if g not in (base_group,)]
+    # Occluders. In per-set mode the body has its own fur-less artwork, so the fur cards must
+    # NOT occlude it: doing so punched zero-sample holes across the neck, cheeks and chest
+    # where the ruff physically covers the skin, even though the body sheet has no ruff in it.
+    # With a shared whole-dog sheet the cards DO occlude, which is what stopped the ruff's
+    # spots bleeding onto neck skin.
+    per_set = bool(_PER_SET_MODE.get("on"))
+    occluders = [base_group]
+    if not (per_set and not is_card):
+        occluders += [g for g in FUR_GROUPS if g not in (base_group,)]
 
     if is_card:
         return (list(FUR_GROUPS), None, exclude, occluders, None, min_facing)
@@ -1907,9 +1921,17 @@ def mcp_capture(white_base=True, size=1024):
 
         _force_3d_viewport()
 
-        # Front, back, left, plus the two pitched views that reach the back ridge and the
-        # underside. Right is mirrored from left by align_views.
-        for pose in CAPTURED_POSES:
+        # THREE views only: front, left, back. Right is mirrored from left by align_views.
+        #
+        # The two pitched captures used to be unconditional, which produced five-panel
+        # contact sheets. Those panels have to be painted as well, and a generated sheet's
+        # top/underside never match this model, so they added mismatched art and read as
+        # streaks - while also making the sheet 5 panels instead of 3. They are now opt-in via
+        # the same `pitched_views` flag the baker reads, so capture and bake always agree.
+        poses_to_capture = tuple(POSE_BY_ANGLE[a] for a in CAPTURE_ANGLES)
+        if bool(_load_config().get("pitched_views", False)):
+            poses_to_capture += tuple(PITCH_POSES)
+        for pose in poses_to_capture:
             spec = _pose_camera_spec(pose, bounds["model_center"],
                                      bounds["model_size"], scene["radius"])
             cam.position = list(spec["position"])
@@ -2092,28 +2114,35 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
     for set_name in chosen:
         groups.setdefault(per_set_sheets.get(set_name, sheet), []).append(set_name)
 
-    for group_sheet, group_sets in groups.items():
-        # Each group aligns into its OWN directory. align_views writes aligned_<pose>.png by
-        # fixed name, so two groups sharing one directory would have the second one's sheets
-        # overwrite the first before it was baked.
-        tag = group_sets[0].lower().replace(" ", "_")
-        group_dir = SESSION_DIR / ("aligned_%s" % tag)
-        group_dir.mkdir(parents=True, exist_ok=True)
-        param = {
-            "session": str(SESSION_DIR / "session.json"),
-            "out_dir": str(group_dir),
-            "dropped": [str(group_sheet)],
-            "single_pose": POSE_BY_ANGLE[0],
-        }
-        param_path = group_dir / "align_param.json"
-        param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
+    # Tell the bake spec whether each set has its own artwork. It changes occlusion: a
+    # fur-less body sheet must not be occluded by the fur cards, or the neck and chest get
+    # no samples. Restored in the finally so a failed apply cannot leave it stuck on.
+    _PER_SET_MODE["on"] = bool(per_set_sheets)
+    try:
+        for group_sheet, group_sets in groups.items():
+            # Each group aligns into its OWN directory. align_views writes aligned_<pose>.png
+            # by fixed name, so two groups sharing one directory would have the second one's
+            # sheets overwrite the first before it was baked.
+            tag = group_sets[0].lower().replace(" ", "_")
+            group_dir = SESSION_DIR / ("aligned_%s" % tag)
+            group_dir.mkdir(parents=True, exist_ok=True)
+            param = {
+                "session": str(SESSION_DIR / "session.json"),
+                "out_dir": str(group_dir),
+                "dropped": [str(group_sheet)],
+                "single_pose": POSE_BY_ANGLE[0],
+            }
+            param_path = group_dir / "align_param.json"
+            param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
 
-        if not _run_align(param_path):
-            raise RuntimeError("align_views failed for %s - see %s"
-                               % (tag, group_dir))
+            if not _run_align(param_path):
+                raise RuntimeError("align_views failed for %s - see %s"
+                                   % (tag, group_dir))
 
-        applied.extend(_apply_multiview(group_sets, group_dir) or
-                       _apply_views(group_dir, group_sets, use_white_base=False))
+            applied.extend(_apply_multiview(group_sets, group_dir) or
+                           _apply_views(group_dir, group_sets, use_white_base=False))
+    finally:
+        _PER_SET_MODE["on"] = False
 
     mode = "baked" if applied else "eyes-only"
 

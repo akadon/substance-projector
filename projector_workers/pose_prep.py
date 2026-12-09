@@ -30,8 +30,10 @@ DOWNSAMPLE = 4
 DILATE_ITERS = 2
 CENTRE = (512, 512)
 MIN_BORDER = 24
-# Poses that get their own reference. Order matters only for the contact sheet layout:
-# the three level views read as a turnaround, the pitched ones are extra coverage.
+# Poses that get their own reference. Only the ones actually CAPTURED end up in clean_by_pose,
+# and build_sheet packs whatever it finds - so this list is a preference order, not a demand.
+# It used to name the two pitched poses unconditionally, which is why the contact sheet came
+# out with five panels even after capture was reduced to three.
 ORDER = ("view000", "view090", "view180", "view000up", "view000down")
 # The side view gives the cleanest height measurement for self-calibration.
 CALIBRATION_POSE = "view090"
@@ -298,7 +300,11 @@ def main():
         "model_size": param["model_size"],
         "baked_group": param.get("baked_group"),
         "sheet_mode": True,
-        "panel_order": list(ORDER),
+        # Only the poses that were actually CAPTURED. Writing all of ORDER here made the
+        # session claim five panels no matter how many views were shot, so align_views tried
+        # split_sheet(rgb, 5) on a 3-panel sheet - which fails, degrades to single_view, and
+        # leaves the other poses unaligned.
+        "panel_order": [p for p in ORDER if p in param["raw"]],
         "poses": {},
     }
 
@@ -370,7 +376,10 @@ def main():
         "session": session_path,
         "contact_sheet": sheet_path,
         "panel_margin_ok": margins_ok,
-        "ref_boxes": {p: session["poses"][p]["ref_box"] for p in ORDER},
+        # Only the poses that were actually captured. Iterating ORDER blindly raised
+        # KeyError('view000up') as soon as capture was reduced to the three level views.
+        "ref_boxes": {p: session["poses"][p]["ref_box"] for p in ORDER
+                      if p in session["poses"]},
     }, indent=2))
 
 

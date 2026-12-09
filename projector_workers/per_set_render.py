@@ -43,9 +43,20 @@ def load_obj(path):
                 p = line.split()
                 verts.append((float(p[1]), float(p[2]), float(p[3])))
             elif line.startswith("f "):
-                idx = [int(t.split("/")[0]) - 1 for t in line.split()[1:]]
-                if len(idx) >= 3:
-                    faces.append((mtl, group, idx[:3]))
+                idx = []
+                for token in line.split()[1:]:
+                    part = token.split("/")[0]
+                    if not part:
+                        continue
+                    i = int(part)
+                    # OBJ allows negative (relative) indices.
+                    idx.append(i - 1 if i > 0 else len(verts) + i)
+                # FAN triangulation, not idx[:3]. Most faces in this export are quads, and
+                # taking only the first three vertices silently dropped the second triangle
+                # of every quad - the rendered silhouette came out as a ribcage of missing
+                # triangles with visible gaps.
+                for k in range(1, len(idx) - 1):
+                    faces.append((mtl, group, [idx[0], idx[k], idx[k + 1]]))
     return np.asarray(verts, dtype=np.float64), faces
 
 
@@ -121,7 +132,10 @@ def render(V, tris, fog, rot_deg, size, span, centre, depth_range):
         intensity = float(np.clip(abs(n @ light), 0.18, 1.0))
 
         zbuf[yi[closer], xi[closer]] = zz[closer]
-        shade[yi[closer], xi[closer]] = 1.0
+        # Keep the lambert term. An earlier version computed it and then wrote a constant 1.0,
+        # producing a featureless flat-white cutout that gave an image model no idea of the
+        # form it was being asked to paint. Plateaus are clamped so dark sides stay readable.
+        shade[yi[closer], xi[closer]] = 0.45 + 0.55 * intensity
 
     # NO depth cue. Multiplying per-texel depth into the shading aliased into heavy speckle
     # on thin card geometry (every card has a slightly different depth, so neighbouring
@@ -191,6 +205,23 @@ def main():
         raise SystemExit("no faces for material %r (excluded %s)"
                          % (material, sorted(exclude)))
 
+    # Companion geometry, drawn faintly behind the target set.
+    #
+    # Two problems this solves:
+    #   * Body excludes `usemtl Eyes`, so the body sheet had empty eye holes. The instruction
+    #     is to KEEP the eyes visible in the body reference while never baking onto them.
+    #   * A ruff-only sheet with no context is just some white blobs - an image model has no
+    #     way to know they are neck fur on a dog. A faint body ghost makes it legible.
+    # Companions are rendered dimmer and never get the target's dilation.
+    ghost_mtls = job.get("ghost_materials")
+    if ghost_mtls is None:
+        ghost_mtls = {"Body": ["Eyes"], "Fluff": ["Body", "Eyes"]}.get(material, [])
+    if isinstance(ghost_mtls, str):
+        ghost_mtls = [ghost_mtls]
+    ghost_tris = [idx for mtl, grp, idx in faces
+                  if mtl in ghost_mtls and grp not in exclude]
+    ghost_shade = float(job.get("ghost_shade", 0.22))
+
     # The fur set is made of thin CARDS, essentially edge-on to every view. Rasterising them
     # literally leaves horizontal 1-pixel stripes: each card is a flat quad seen at ~0
     # degrees, so its projected area is a sliver and adjacent cards do not touch. The sheet
@@ -215,21 +246,49 @@ def main():
     for pose in poses:
         # Frame in the CAMERA's own plane for this rotation, so every pose is centred and
         # fills the panel identically. Framing on world axes squashed the model into a strip.
+        #
+        # The frame uses the TARGET plus its companions, not the target alone: framing a ruff
+        # to itself zoomed it up until it looked like a whole creature, which is what made a
+        # generated "fur shawl" plausible. The companion bounds keep the real scale.
+        frame_used = used if not ghost_tris else np.unique(
+            np.concatenate([np.asarray(used), np.asarray(ghost_tris).ravel()]))
         R = rotation(pose["rotation"])
         Pc = V @ R
-        lo2, hi2 = Pc[used].min(axis=0), Pc[used].max(axis=0)
+        lo2, hi2 = Pc[frame_used].min(axis=0), Pc[frame_used].max(axis=0)
         centre2 = ((lo2 + hi2) / 2.0)
         span2 = float(max(hi2[0] - lo2[0], hi2[1] - lo2[1])) * 1.20
+        depth_span = float(hi2[2] - lo2[2])
 
-        shade, hit, _px, _py = render(
+        # Ghost pass first (behind), then the target on top.
+        shade = None
+        hit = None
+        if ghost_tris:
+            g_shade, g_hit, _gx, _gy = render(
+                V, ghost_tris, None, pose["rotation"], size, span2,
+                (centre2[0], centre2[1], 0.0), depth_span)
+            shade = np.where(g_hit, g_shade * ghost_shade, 0.0).astype(np.float32)
+            hit = g_hit.copy()
+
+        t_shade, t_hit, _px, _py = render(
             V, tris, None, pose["rotation"], size, span2,
-            (centre2[0], centre2[1], 0.0), float(hi2[2] - lo2[2]))
+            (centre2[0], centre2[1], 0.0), depth_span)
+
+        if shade is None:
+            shade, hit = t_shade, t_hit
+        else:
+            # Target wins wherever it covers, including over the ghost.
+            shade = np.where(t_hit, t_shade, shade)
+            hit = hit | t_hit
 
         if dilate_px > 0:
+            before = hit.copy()
             hit = dilate_mask(hit, dilate_px)
             # Shading must follow the dilated silhouette or the added band stays black.
             for _ in range(dilate_px * 2):
                 shade = grow_shade(shade, hit)
+            # Only the target's own dilation should brighten; keep ghosts dim.
+            added = hit & ~before
+            shade = np.where(added, np.maximum(shade, ghost_shade), shade)
 
         rgb = np.repeat(np.clip(shade * 235.0, 0, 255)[..., None], 3, axis=2)
         rgb[~hit] = np.array(job.get("background", [58, 58, 58]), dtype=np.float32)
@@ -245,6 +304,8 @@ def main():
         "size": [int(sheet.shape[1]), int(sheet.shape[0])],
         "stats": stats,
         "tris": len(tris),
+        "ghost_tris": len(ghost_tris),
+        "ghost_materials": ghost_mtls,
     }, indent=2))
 
 
