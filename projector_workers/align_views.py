@@ -150,18 +150,36 @@ def split_sheet(rgb, expect):
 
     if rows == 1:
         bands = _figure_bands(rgb, expect)
-        if bands is None:
-            return None
-        # Split at the midpoint of each gutter, so no figure is cut.
-        splits = [0]
-        for i in range(len(bands) - 1):
-            splits.append((bands[i][1] + bands[i + 1][0]) // 2)
-        splits.append(w)
-        for i in range(len(bands)):
-            x0, x1 = splits[i], splits[i + 1]
-            if x1 - x0 < 8:
+        if bands is not None:
+            # Split at the midpoint of each gutter, so no figure is cut.
+            splits = [0]
+            for i in range(len(bands) - 1):
+                splits.append((bands[i][1] + bands[i + 1][0]) // 2)
+            splits.append(w)
+            for i in range(len(bands)):
+                x0, x1 = splits[i], splits[i + 1]
+                if x1 - x0 < 8:
+                    return None
+                panels.append(rgb[:, x0:x1])
+        else:
+            # NO GUTTERS -> EQUAL CELLS, never "give up".
+            #
+            # Returning None here used to fall through to single_view, which handed the WHOLE
+            # 3-panel sheet to every pose. Measured on a real sheet: each panel was drawn on its
+            # own lighter rectangle with no empty gutter between them, so band detection found
+            # nothing, and the result was 58% of the front view's alpha being dark background
+            # baked straight onto the model.
+            #
+            # A model that draws panel boxes still lays them out evenly, so equal cells are the
+            # correct fallback. Worse framing is recoverable; projecting three dogs into one
+            # pose is not.
+            cell_w = w // expect
+            if cell_w < 8:
                 return None
-            panels.append(rgb[:, x0:x1])
+            for i in range(expect):
+                # Inset a little to drop the panel border line the model may draw.
+                inset = max(1, cell_w // 80)
+                panels.append(rgb[:, i * cell_w + inset:(i + 1) * cell_w - inset])
     else:
         cols = max(1, expect // rows)
         cell_w = w // cols
@@ -178,14 +196,61 @@ def split_sheet(rgb, expect):
 
 
 # ------------------------------------------------------- artwork subject mask
+def background_colours(rgb):
+    """Every colour that counts as background, not just the border.
+
+    Most image models return a sheet with TWO background tones: a dark outer frame and a
+    lighter plate drawn inside each panel. Taking only the border colour classified the inner
+    plate as subject, so it was kept as artwork and baked onto the model - measured as 61.8% of
+    the front view's alpha being near-black, which is what turned the body dark.
+
+    Returns the border colour plus any second flat tone that covers a large share of the image
+    and is close enough in luminance to be a plate rather than fur. Both are then treated as
+    background by the flood fill and by the plate strip.
+    """
+    border = pp.border_background(rgb).astype(np.int16)
+    flat = rgb.reshape(-1, 3).astype(np.int16)
+    # Quantise so antialiasing and compression noise land in the same bucket.
+    key = (flat // 8).astype(np.int64)
+    packed = key[:, 0] * 1024 + key[:, 1] * 32 + key[:, 2]
+    counts = np.bincount(packed)
+    if counts.size == 0:
+        return [border]
+    order = np.argsort(counts)[::-1][:6]
+    out = [border]
+    total = float(flat.shape[0])
+    for bin_id in order:
+        share = counts[bin_id] / total
+        if share < 0.06:
+            continue
+        members = flat[packed == bin_id]
+        if members.size == 0:
+            continue
+        colour = members.mean(axis=0)
+        lum = float(colour.mean())
+        # Plates are dark and desaturated. A saturated or bright tone is fur, not background.
+        sat = float(colour.max() - colour.min())
+        if lum > 135 or sat > 42:
+            continue
+        if any(np.abs(colour - c).sum() < 30 for c in out):
+            continue
+        out.append(colour.astype(np.int16))
+        if len(out) >= 3:
+            break
+    return out
+
+
 def flood_background(rgb):
     """Mask of pixels reachable from the border through background-like colour.
 
     White fur inside the body must never be classified as a white background, so
     reachability - not colour similarity alone - decides what is background.
     """
-    bg = pp.border_background(rgb)
-    close = np.abs(rgb.astype(np.int16) - bg.astype(np.int16)).sum(axis=2) <= BG_MATCH_THRESHOLD
+    colours = background_colours(rgb)
+    close = np.zeros(rgb.shape[:2], dtype=bool)
+    for bg in colours:
+        close |= np.abs(rgb.astype(np.int16) - bg.astype(np.int16)).sum(axis=2) \
+            <= BG_MATCH_THRESHOLD
 
     h, w = close.shape
     scale = 4
@@ -528,7 +593,7 @@ def align_view(art_rgb, session, pose, out_path):
     # Reading the corners there always returned (36,36,36) - measured diff to the renderer's
     # real (58,58,58) plate is 66, well past the 42 threshold - so the plate strip below never
     # fired and enclosed grey gaps kept baking onto inner limbs. Sample the input instead.
-    plate_src = pp.border_background(art_rgb)
+    plate_colours = background_colours(art_rgb)
     subject_mask, art_box = artwork_box(art_rgb)
     ax0, ay0, ax1, ay1 = art_box
     if ax1 <= ax0 or ay1 <= ay0:
@@ -715,21 +780,58 @@ def align_view(art_rgb, session, pose, out_path):
     # Strip PLATE-COLOURED pixels that fall OUTSIDE the model.
     #
     # This is where the "enclosed grey gap" problem is actually solvable: ref_mask now says
-    # which pixels belong to the model, so a pixel that both matches the plate colour and sits
+    # which pixels belong to the model, so a pixel that both matches a plate colour and sits
     # outside the registered silhouette is genuinely background - the gap between the legs,
     # under the tail, inside a collar. Gating on ref_mask is what makes it safe: a cheetah spot
     # inside the body also matches the plate colour but is INSIDE the mask, so it survives.
     # Doing this test earlier, before registration, erased every dark marking.
     #
+    # Use ALL background colours, not just the border: a sheet that draws a lighter plate
+    # inside its panels would otherwise keep that plate as art and bake it onto the model.
+    #
     # Gate on an ERODED ref_mask, not the raw one. `alpha` uses dilate_mask(ref_mask, 4), so its
     # outer edge already reaches 4 px beyond the true silhouette; testing against the undilated
     # mask would strip real rim pixels there and shave the outline.
-    plate = np.asarray(plate_src, dtype=np.int16)
     rgb_canvas = canvas[:, :, :3]
-    canvas_diff = np.abs(rgb_canvas.astype(np.int16) - plate).sum(axis=2)
-    plate_outside = (canvas_diff < 42) & ~erode_mask(ref_mask, 2)
-    if plate_outside.any():
-        alpha &= ~plate_outside
+    canvas_i = rgb_canvas.astype(np.int16)
+    plate_outside = np.zeros(alpha.shape, dtype=bool)
+    for bg in plate_colours:
+        diff = np.abs(canvas_i - bg.astype(np.int16)).sum(axis=2)
+        plate_outside |= diff < 42
+    plate_outside &= ~erode_mask(ref_mask, 2)
+
+    # Also strip LARGE ENCLOSED plate-coloured gaps.
+    #
+    # The flood fill only reaches background connected to the border. A plate-coloured region
+    # that the artwork's own shape encloses - the hollow middle of a fur ruff ring, the gap
+    # under a curled tail - is unreachable, so it stayed "subject" and baked as a dark block.
+    # Measured on a ruff sheet: 19.5% of the front view's alpha was that hole.
+    #
+    # Size is what separates a gap from a marking: the hole in a ruff is a large connected blob,
+    # a cheetah spot or a tear stripe is small. Components below the floor are left alone, so
+    # markings survive.
+    enclosed = np.zeros(alpha.shape, dtype=bool)
+    for bg in plate_colours:
+        diff = np.abs(canvas_i - bg.astype(np.int16)).sum(axis=2)
+        enclosed |= diff < 42
+    enclosed &= alpha
+    if enclosed.any():
+        # _components works on a DOWNSAMPLE grid and returns labels at that size, so upscale
+        # before using them against full-resolution alpha.
+        labels, blobs, (sh, sw) = pp._components(enclosed)
+        if blobs:
+            biggest = max(b["area"] for b in blobs)
+            # 12% of the largest blob: comfortably above a spot, below a real gap.
+            floor = max(biggest * 0.12, 64)
+            drop = [b["id"] for b in blobs if b["area"] >= floor]
+            if drop:
+                small = np.isin(labels, drop)
+                full = np.repeat(np.repeat(small, pp.DOWNSAMPLE, axis=0),
+                                 pp.DOWNSAMPLE, axis=1)
+                if full.shape != alpha.shape:
+                    full = np.asarray(Image.fromarray(full.astype(np.uint8) * 255).resize(
+                        (alpha.shape[1], alpha.shape[0]), Image.NEAREST)) > 127
+                alpha &= ~full
 
     if target_mask is not None:
         # Ghost-only pixels never survive, whatever the model drew there.
