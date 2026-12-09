@@ -23,6 +23,9 @@ import numpy as np
 from PIL import Image, ImageOps
 
 import pose_prep as pp
+# Share the exact rotation convention the shape renderer used, so a panel frame can be mapped
+# into the session's projection without the two drifting apart.
+from per_set_render import rotation
 
 # Resolution multiplier over the 1024 reference render.
 #
@@ -373,6 +376,11 @@ def dilate_mask(mask, iterations):
     return out
 
 
+def erode_mask(mask, iterations):
+    """Shrink a mask. De Morgan of dilate_mask, so the two always stay consistent."""
+    return ~dilate_mask(~mask, iterations)
+
+
 # ------------------------------------------------------------------- alignment
 def _mask_at(mask, w, h):
     """Resize a boolean mask to (w, h) and threshold back to bool."""
@@ -513,6 +521,14 @@ def solve_isotropic_iou(art_mask, ref_mask, ref_box, ds=4):
 
 def align_view(art_rgb, session, pose, out_path):
     """Warp one artwork view onto its reference silhouette and save it RGBA."""
+    # Measure the plate colour from the ARTWORK, not from the finished canvas.
+    #
+    # The canvas is not a safe place to sample it: everything outside the pasted art is
+    # overwritten with grown_canvas, whose unreachable corners are hardcoded SCENE_BG (36,36,36).
+    # Reading the corners there always returned (36,36,36) - measured diff to the renderer's
+    # real (58,58,58) plate is 66, well past the 42 threshold - so the plate strip below never
+    # fired and enclosed grey gaps kept baking onto inner limbs. Sample the input instead.
+    plate_src = pp.border_background(art_rgb)
     subject_mask, art_box = artwork_box(art_rgb)
     ax0, ay0, ax1, ay1 = art_box
     if ax1 <= ax0 or ay1 <= ay0:
@@ -648,22 +664,70 @@ def align_view(art_rgb, session, pose, out_path):
             idx = order.index(pose) if pose in order else 0
             tm_full = np.asarray(Image.open(tm_path).convert("L"))
             pw = tm_full.shape[1] // max(len(order), 1)
-            slab = tm_full[:, idx * pw:(idx + 1) * pw]
-            slab = np.asarray(Image.fromarray(slab).resize((CANVAS, CANVAS), Image.LANCZOS))
-            target_mask = slab > 127
+            slab = Image.fromarray(tm_full[:, idx * pw:(idx + 1) * pw])
+
+            # Map the panel into the SESSION's projection, not a blind resize.
+            #
+            # The shape sheet is framed on the target's own centre with one shared span; the
+            # session (and therefore ref_mask and the 3D map) frames each pose on the whole
+            # model with that pose's own W_world. Stretching the slab straight to CANVAS
+            # shifted and rescaled it by ~9%, and dilate(target_mask, 6) then sliced the top of
+            # the snout off in side view.
+            #
+            # Both are axis-aligned orthographic for the same pose rotation, so the two frames
+            # differ only by a scale and a translation, and the mapping is exact:
+            #   panel = N/2 + (V - centre)/span*N
+            #   canvas = CANVAS/2 + (V - pos)*CANVAS/W
+            frames_path = os.path.splitext(tm_path)[0] + ".json"
+            frames = []
+            if os.path.exists(frames_path):
+                with open(frames_path, "r", encoding="utf-8-sig") as fh:
+                    frames = json.load(fh)
+            # Panel order is the only key both sides share: the sheet names its poses
+            # front/left/back, the session names them view000/view090/view180.
+            fr = frames[idx] if isinstance(frames, list) and idx < len(frames) else None
+            if fr and fr.get("span"):
+                ref_pose = session["poses"][pose]
+                W = float(ref_pose["W_world"])
+                H = float(ref_pose["H_world"])
+                # The panel projects `V @ R`; the session projects `(V - pos) @ R`. Rotate the
+                # camera position into that same rotated space, or the offset is wrong for
+                # every pose except view000 (where R is the identity and the two coincide).
+                R = rotation(ref_pose.get("rotation") or (0.0, 0.0, 0.0))
+                pos_rot = np.asarray(ref_pose["position"], dtype=np.float64) @ R
+                px_, py_ = float(pos_rot[0]), float(pos_rot[1])
+                cx_, cy_ = float(fr["centre"][0]), float(fr["centre"][1])
+                N, span = float(fr["size"]), float(fr["span"])
+                kx, ky = (N / span) * (W / CANVAS), (N / span) * (H / CANVAS)
+                slab = slab.transform((CANVAS, CANVAS), Image.AFFINE,
+                                      (kx, 0.0, N / 2.0 + (px_ - cx_) * N / span
+                                                - (CANVAS / 2.0) * kx,
+                                      0.0, ky, N / 2.0 + (cy_ - py_) * N / span
+                                                - (CANVAS / 2.0) * ky),
+                                      resample=Image.BILINEAR)
+            else:
+                # No frame recorded (older session): fall back to the plain stretch.
+                slab = slab.resize((CANVAS, CANVAS), Image.LANCZOS)
+            target_mask = np.asarray(slab) > 127
         except Exception:
             target_mask = None
 
-    # The plate colour of what is actually on this canvas (corners are always padding).
+    # Strip PLATE-COLOURED pixels that fall OUTSIDE the model.
+    #
+    # This is where the "enclosed grey gap" problem is actually solvable: ref_mask now says
+    # which pixels belong to the model, so a pixel that both matches the plate colour and sits
+    # outside the registered silhouette is genuinely background - the gap between the legs,
+    # under the tail, inside a collar. Gating on ref_mask is what makes it safe: a cheetah spot
+    # inside the body also matches the plate colour but is INSIDE the mask, so it survives.
+    # Doing this test earlier, before registration, erased every dark marking.
+    #
+    # Gate on an ERODED ref_mask, not the raw one. `alpha` uses dilate_mask(ref_mask, 4), so its
+    # outer edge already reaches 4 px beyond the true silhouette; testing against the undilated
+    # mask would strip real rim pixels there and shave the outline.
+    plate = np.asarray(plate_src, dtype=np.int16)
     rgb_canvas = canvas[:, :, :3]
-    corner = np.concatenate([
-        rgb_canvas[:4, :].reshape(-1, 3), rgb_canvas[-4:, :].reshape(-1, 3),
-        rgb_canvas[:, :4].reshape(-1, 3), rgb_canvas[:, -4:].reshape(-1, 3),
-    ])
-    plate = np.median(corner, axis=0)
-    canvas_diff = np.abs(rgb_canvas.astype(np.int16)
-                         - plate.astype(np.int16)).sum(axis=2)
-    plate_outside = (canvas_diff < 42) & ~ref_mask
+    canvas_diff = np.abs(rgb_canvas.astype(np.int16) - plate).sum(axis=2)
+    plate_outside = (canvas_diff < 42) & ~erode_mask(ref_mask, 2)
     if plate_outside.any():
         alpha &= ~plate_outside
 

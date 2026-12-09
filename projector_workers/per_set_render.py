@@ -339,9 +339,36 @@ def main():
     if mask_path and target_only:
         masks = [np.where(m, 255, 0).astype(np.uint8) for m in target_only]
         Image.fromarray(np.concatenate(masks, axis=1), "L").save(mask_path, "PNG")
+
+    # Record the exact frame each panel was drawn with.
+    #
+    # This sheet is framed on the target's own centre with ONE shared span across poses, while
+    # session.json (and therefore ref_mask and the 3D map) frames each pose on the whole model
+    # with that pose's own W_world - measured 230.3 / 204.1 / 199.2 against a shared span of
+    # ~222. Stretching a panel straight to the canvas therefore shifts AND rescales it by ~9%,
+    # which was slicing the top of the snout off. Both projections are axis-aligned
+    # orthographic for the same pose rotation, so the two frames differ only by a scale and a
+    # translation: writing the numbers down lets the aligner map them exactly.
+    # Recorded as a LIST in panel order, not keyed by pose name.
+    #
+    # The sheet's pose names are front/left/back while session.json uses view000/view090/
+    # view180. Keying by name meant the aligner's lookup always missed and silently fell back
+    # to the blind stretch - the bug this frame data exists to prevent. Panel order is the one
+    # thing both sides already agree on.
+    mask_frames = []
+    for pose in poses:
+        lo2, hi2 = pose_frames[pose["name"]]
+        centre2 = ((lo2 + hi2) / 2.0)
+        mask_frames.append({
+            "name": pose["name"],
+            "centre": [float(centre2[0]), float(centre2[1])],
+            "span": float(shared_span),
+            "size": int(sheet.shape[0]),
+        })
     print(json.dumps({
         "out": out_path,
         "set": material,
+        "mask_frames": mask_frames,
         "panels": [p["name"] for p in poses],
         "size": [int(sheet.shape[1]), int(sheet.shape[0])],
         "stats": stats,

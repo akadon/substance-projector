@@ -2056,6 +2056,17 @@ def _render_set_sheet(set_name, size=None):
     if done.returncode != 0 or not out_png.exists():
         raise RuntimeError("per_set_render failed for %s: %s"
                            % (set_name, (done.stderr or done.stdout)[-500:]))
+
+    # Persist the frame each panel was drawn with, so the aligner can map the target mask into
+    # the session's projection instead of stretching the panel blindly to the canvas.
+    try:
+        info = json.loads(done.stdout[done.stdout.find("{"):done.stdout.rfind("}") + 1])
+        frames = info.get("mask_frames")
+        if frames:
+            (out_dir / ("shape_%s_mask.json" % set_name.lower())).write_text(
+                json.dumps(frames, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     return out_png
 
 
@@ -2159,9 +2170,19 @@ def mcp_apply(sheet_path, sets=None, eye_colours=None, sheet_for=None):
                 # one-panel drop" and only ever validated aligned_view000.png - so a full
                 # align with stale siblings reported a cache hit.
                 "panels": len(capture_poses),
-                # Target-only silhouette for this set, if a shape sheet was rendered for it.
-                "target_mask": str(SESSION_DIR / "per_set"
-                                   / ("shape_%s_mask.png" % tag)),
+                # Target-only silhouette, ONLY where the ghost is a real hazard.
+                #
+                # A per-set sheet draws the target over a faint body ghost, so a model that
+                # paints the ghost can bleed body colour onto fur tips - that is Fluff's
+                # problem and this mask fixes it.
+                #
+                # Body must NOT get one. Its 3D map already excludes usemtl Eyes, so it has no
+                # ghost to defend against; meanwhile the silhouette carries eye sockets, and
+                # punching those as alpha holes makes fast_apply's 3-px erosion of
+                # (alpha >= 0.98) eat outward into the eyelids, brow and nose bridge.
+                "target_mask": (str(SESSION_DIR / "per_set"
+                                    / ("shape_%s_mask.png" % tag))
+                                if _is_fluff(group_sets[0]) else ""),
             }
             param_path = group_dir / "align_param.json"
             param_path.write_text(json.dumps(param, indent=2), encoding="utf-8")
