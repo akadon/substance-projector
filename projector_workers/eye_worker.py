@@ -174,8 +174,14 @@ def main():
     rim = np.array(cols.get("rim", [26, 18, 14]), dtype=np.float32)
 
     # Radii as a fraction of the island radius.
+    #
+    # 0.34 / 0.86 rather than 0.34 / 0.72. At 0.72 the sclera occupied the outer 28% of the
+    # ball, which on a stylised creature reads as a pale RING around the iris rather than as an
+    # eye - that halo was the most visible defect on the face. A real canine eye is almost all
+    # iris from the front; only a thin sliver of sclera shows at the corners. Pushing the iris
+    # to 0.86 and keeping the rim dark leaves the pale band only at the very edge.
     pupil_r = float(job.get("pupil_radius", 0.34))
-    iris_r = float(job.get("iris_radius", 0.72))
+    iris_r = float(job.get("iris_radius", 0.86))
 
     isl = islands(verts, uvs, faces, material)
     if not isl:

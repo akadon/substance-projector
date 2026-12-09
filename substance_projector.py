@@ -939,7 +939,7 @@ def _bake_multiview_atlas(aligned_dir, sets, resolution=2048):
             "assert_zero_offset": True,
             "resolution": int(resolution),
             "screen": 1024,
-            "angle_power": 8.0,
+            "angle_power": ANGLE_POWER,
             "dilate": 4,
             "depth_tolerance": 0.04,
             "out_dir": str(out_dir),
@@ -1061,6 +1061,18 @@ MAP_CACHE = WORK_DIR / "cache"
 
 MAP_VERSION = "v8"
 
+# How decisively a texel is handed to the camera that saw it most head-on.
+#
+# One definition, used by every bake job AND by the map cache key. It has to be in the key:
+# this value decides which camera wins each texel, so a change alters the cached map. When the
+# key omitted it, tuning this looked like a no-op - the old map was reused and the render came
+# back unchanged.
+#
+# 8.0 rather than the worker's 2.0 default. At 2.0 a grazing camera keeps a large share of a
+# neighbouring view's weight, so side-view artwork bled across the muzzle; at 8.0 the frontal
+# view owns the face and the tear stripes, nose and forehead spots land correctly.
+ANGLE_POWER = 8.0
+
 
 def _set_map_path(set_name):
     """Cache path for a set's sampling map, keyed by project AND capture.
@@ -1099,6 +1111,19 @@ def _set_map_path(set_name):
                 or bool(_load_config().get("pitched_views", False))))
             # Occlusion differs in per-set mode, so the map must be rebuilt when it changes.
             parts.append("perset:%d" % (1 if _PER_SET_MODE.get("on") else 0))
+            # The SAMPLING SETTINGS are part of the map, not just the geometry and cameras.
+            # angle_power and min_facing decide which camera wins each texel, so changing
+            # either changes the map's contents. They were missing from this key, which made
+            # a tuning change look like a no-op: `_use_fast` found the cached .npz, the bake
+            # reused the old per-texel weights, and the only symptom was an unchanged render.
+            # That is exactly how "raise angle_power to sharpen the face" silently did nothing
+            # until the cache was cleared by hand.
+            try:
+                for name in ("Body", "Fluff"):
+                    spec = _bake_spec(name, _base_group())
+                    parts.append("%s:%.3f:%.3f" % (name, float(spec[5]), ANGLE_POWER))
+            except Exception:
+                parts.append("spec:unknown")
             for pose in sorted(session.get("poses", {})):
                 parts.append("%s:%.3f" % (pose, float(session["poses"][pose]["W_world"])))
             fingerprint = hashlib.sha256(
@@ -1298,7 +1323,7 @@ def _build_set_map(set_name, map_path, python_exe):
             "assert_zero_offset": True,
             "resolution": 2048,
             "screen": 1024,
-            "angle_power": 8.0,
+            "angle_power": ANGLE_POWER,
             "views": views,
         }
         # build_map.py reads JDIR for the job and MAP_OUT for the destination, so the job is
